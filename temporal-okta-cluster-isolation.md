@@ -1,596 +1,495 @@
 # Temporal Cluster Isolation with Okta SSO
 
-## 1. Background and Objectives
+## 1. Requirements and Scope
 
-The company operates multiple self-hosted Temporal clusters and uses Okta as the identity provider for human users. Temporal Frontend already verifies JWT signatures using a JWKS provider. However, a valid signature alone does not establish that a token is intended for a particular cluster.
+The company operates multiple self-hosted Temporal clusters. All clusters share exactly one Okta OIDC Application (one Client ID and Client Secret).
 
-The objective is to reject a valid Dev token at the Prod Frontend before looking up user permissions.
+- Support Web UI SSO using OIDC Authorization Code Flow. CLI authentication is out of scope.
+- Reject a token issued for one cluster when it is presented to another cluster.
+- Continue using the existing JWKS-based JWT verification at Temporal Frontend.
+- Extract a verified human identity (corporate email or stable Okta User ID).
+- Keep namespace permissions and operation authorization in Cassandra ACL, not in Okta.
+- Keep Okta human authentication separate from SPIRE workload authentication.
+- Allow multiple Custom Authorization Servers if approved by the Okta administration team.
 
-- Support Web UI SSO using Authorization Code Flow and CLI login using Device Authorization Flow.
-- Validate tokens locally at Temporal Frontend.
-- Extract a verified user identifier (corporate email or Okta user ID).
-- Keep namespace-level authorization in Cassandra ACL, independently of Okta.
-- Keep Okta human authentication independent of SPIRE workload authentication.
+**Security boundary:** the primary requirement is isolation of already-issued tokens. It is not proof that a particular physical UI Server requested a token. Because the Application credentials are shared, independent client authentication or additional controls would be required for strong isolation of token acquisition itself.
+
+## 2. Okta Architecture and Token Semantics
+
+### 2.1 Application vs. Authorization Server
+
+An Okta Application registers an OAuth/OIDC client. An Authorization Server is a logical token issuance and policy boundary hosted by Okta; it is not a separate service that the Temporal team must deploy.
 
 | Component | Responsibility |
 |---|---|
-| Okta Application | OAuth client registration, application assignment and login eligibility |
-| Okta Authorization Server | Token issuance, audience, claims, access policies |
-| Temporal UI Server / CLI | Obtain, refresh and forward tokens |
-| Frontend Token Validator | Validate credentials and cluster binding |
-| ClaimMapper / PermissionModel | Extract verified identity and retrieve Cassandra ACL permissions |
-| Authorizer | Authorize requested Temporal API operations |
+| Okta Application | Client ID, Client Secret, registered callback URIs, user/group assignment |
+| Okta Custom Authorization Server | Issuer, Access Token audience, signing keys, claims, scopes, access policies and token lifetime |
+| Temporal UI Server | Initiate OIDC login, exchange authorization code, establish session and forward selected token |
+| Temporal Frontend | Validate the token and its cluster binding |
+| Custom ClaimMapper / PermissionModel | Extract verified identity and retrieve Cassandra ACL |
+| Authorizer | Evaluate the requested Temporal operation against namespace permissions |
 
-## 2. Token Types and Claims
+Okta explicitly supports a single OAuth client obtaining tokens from different Custom Authorization Servers. Each server has its own issuer URI and signing key. See [Authorization servers][okta-as] and [API Access Management][okta-api].
 
-| Property | ID Token | Access Token |
+### 2.2 Token Types
+
+| Claim / property | ID Token | Access Token |
 |---|---|---|
-| Primary purpose | User authentication | Resource access |
-| Intended consumer | OIDC client | Resource server |
+| Intended consumer | OIDC client | Resource Server |
 | `iss` | Authorization Server issuer | Authorization Server issuer |
-| `aud` | OIDC Application Client ID | Resource audience configured on the Custom Authorization Server |
-| `cid` | Not a standard ID Token claim | Client ID of the OAuth client that obtained the token |
-| `sub` | OIDC subject identifier | Configurable subject; typically the login name for user-bound tokens |
-| `uid` | Not normally included | Okta user ID for user-bound tokens |
-| `email` | Standard OIDC profile claim, subject to inclusion rules | Can be added as a custom claim |
-| `scp` | Not normally included | Granted OAuth scopes |
-| `nonce` | Login-time correlation, when applicable | Not applicable |
+| `aud` | Application Client ID | Resource audience |
+| `cid` | Not a standard ID Token claim | Requesting OAuth Client ID |
+| `sub` | Subject identifier | Configurable subject (often login name) |
+| `uid` | Not normally present | Okta User ID for user-bound tokens |
+| `email` | Standard OIDC profile claim, when included | Can be added as a custom claim |
+| `scp` | Not normally present | Granted scopes |
 | Custom claims | Supported | Supported |
-| Recommended for backend API access | No | Yes |
+| Recommended as Frontend API credential | No (compatibility option) | Yes |
 
-An Access Token is preferable for Temporal Frontend because Frontend acts as a resource server. An ID Token may still be used by the UI for login and session management even when the Access Token is forwarded to Frontend.
+An ID Token proves authentication to the OIDC client; an Access Token is intended to be consumed by the API. Both can be verified using the corresponding issuer's JWKS. Do not assume that `sub` has the same value in both token types.
 
-`aud` identifies the intended recipient; `cid` identifies the OAuth client. They are not interchangeable. CID-based isolation depends on a trusted client-to-cluster mapping.
+### 2.3 Candidate Solutions
 
-### 2.1 Can ID Tokens Be Customized?
+| Solution | Frontend token | Applications | Custom Authorization Servers | Cluster binding |
+|---|---|---:|---:|---|
+| A1 — Dedicated Authorization Server | Access Token | 1 | N | `iss` + resource `aud` |
+| A2 — Dedicated Authorization Server | ID Token | 1 | N | `iss` + issuer-specific JWKS; shared client `aud` |
+| B1 — Callback URI + Inline Hook | Access Token or ID Token | 1 | 1 | Signed `callback_uri` custom claim |
+| B2 — Callback URI + Dynamic Audience | Access Token | 1 | 1 | Hook-generated resource `aud` |
 
-Yes. Okta supports custom claims in both ID Tokens and Access Tokens through a Custom Authorization Server. Claims can be derived from user attributes, application profile attributes, group membership, and supported Okta Expression Language expressions.
+A1 and A2 are configuration-based alternatives. B1 and B2 require a custom Token Inline Hook service and an issuance/refresh proof of concept (PoC).
 
-| Custom claim | Example expression | Purpose |
-|---|---|---|
-| `temporal_cluster` | `app.profile.temporal_cluster` | Cluster identifier |
-| `employee_id` | `user.employeeNumber` | Employee identifier, if available |
-| `department` | `user.department` | Department |
-| `email` | `user.email` | Corporate email, when custom inclusion is needed |
+## 3. Solution A — Dedicated Authorization Server per Cluster
 
-For an ID Token custom cluster claim, navigate to **Security → API → Authorization Servers → Claims → Add Claim**.
+### 3.1 Common Okta Configuration
 
-| Setting | Value |
-|---|---|
-| Name | `temporal_cluster` |
-| Include in token type | ID Token |
-| Inclusion | Always |
-| Value type | Expression |
-| Value | `app.profile.temporal_cluster` |
-| Scope inclusion | Any scope, where applicable |
+Use one existing Web OIDC Application for all clusters. Register every permitted sign-in redirect URI in that Application.
 
-Example:
-
-```json
-{
-  "iss": "https://company.okta.com/oauth2/default",
-  "aud": "prod_ui_client",
-  "sub": "00u123456789",
-  "email": "alice@company.com",
-  "temporal_cluster": "prod",
-  "exp": 1796203600
-}
+```text
+https://temporal-dev.company.com/auth/sso/callback
+https://temporal-prod.company.com/auth/sso/callback
 ```
 
-Important limitations:
+Create one Custom Authorization Server per cluster in **Security > API > Authorization Servers > Add Authorization Server**.
 
-- A customized ID Token is still an ID Token, not an Access Token.
-- Its standard `aud` must identify the OIDC client. Ordinary custom claim configuration cannot replace it with an arbitrary resource audience.
-- A cluster claim supplements rather than replaces audience validation.
-- The OIDC client must perform the applicable login-time checks, including nonce validation when required.
-- Org Authorization Servers have more limited claim customization capabilities, such as group claims. Use a Custom Authorization Server for the general-purpose custom claims described here.
-
-Official references: [Customize tokens with custom claims](https://developer.okta.com/docs/guides/customize-tokens-returned-from-okta/main/), [Okta Expression Language](https://developer.okta.com/docs/reference/okta-expression-language/), and [Authorization Servers](https://developer.okta.com/docs/concepts/auth-servers/).
-
-## 3. Proposed Solutions
-
-| Solution | Token Type | Cluster Isolation Mechanism |
+| Setting | Dev | Prod |
 |---|---|---|
-| A | ID Token | Application Client ID in `aud` |
-| B | Access Token | Cluster-specific issuer and resource audience |
-| C | Access Token | Application Client ID in `cid` |
-| D1 | Access Token | Custom `temporal_cluster` claim |
-| D2 | ID Token | Application audience plus custom `temporal_cluster` claim |
+| Application Client ID | `temporal_client` | `temporal_client` |
+| Authorization Server name | `temporal-dev` | `temporal-prod` |
+| Issuer | `https://company.okta.com/oauth2/aus_dev` | `https://company.okta.com/oauth2/aus_prod` |
+| Configured Access Token audience | `https://temporal-dev.company.com` | `https://temporal-prod.company.com` |
+| JWKS endpoint | `/oauth2/aus_dev/v1/keys` | `/oauth2/aus_prod/v1/keys` |
+| Registered callback | Dev callback | Prod callback |
+| Allowed OAuth client | Shared Application | Shared Application |
 
-Examples assume two clusters (Dev and Prod), each with a Web UI and a CLI. Client IDs and URLs are illustrative. Okta generates actual Client IDs and Authorization Server IDs.
+The authorization server IDs above are placeholders; Okta generates the actual identifiers. The callback registrations belong to the shared Application, not to each Authorization Server. Audience values are resource identifiers, not URLs the Frontend needs to contact.
 
-### 3.1 Common Application Configuration
+For each Authorization Server, create an access policy assigned to the same OIDC Application and configure a matching Authorization Code rule, permitted scopes, eligible users/groups, and appropriate token lifetimes. Enable refresh only if required and supported by the UI configuration. Do not configure Temporal namespace permissions in these policies.
 
-| Application | Type | Example Client ID |
-|---|---|---|
-| Temporal Dev UI | Web | `dev_ui_client` |
-| Temporal Dev CLI | Native | `dev_cli_client` |
-| Temporal Prod UI | Web | `prod_ui_client` |
-| Temporal Prod CLI | Native | `prod_cli_client` |
+Use the issuer's OIDC discovery document to obtain and verify its endpoints and `jwks_uri`:
 
-Configure Authorization Code Flow for UI clients, Device Authorization Flow for CLI clients, application assignments, and appropriate Authorization Server access policies. Configure registered redirect URIs, client authentication and PKCE as applicable to the selected flow. Request `openid` for OIDC and `profile` / `email` when needed; request `offline_access` when refresh tokens are required and enabled. Confirm that the chosen Device Authorization Flow returns the required token type.
-
-### 3.2 Solution A: ID Token with Application-Specific Audience
-
-**Token type:** ID Token.
-
-**Design:** Use one shared Authorization Server and separate OIDC applications for each cluster. Okta automatically sets ID Token `aud` to the Client ID. Each Frontend accepts only its own cluster's Client IDs as audiences.
-
-#### Okta Configuration
-
-- Use a shared issuer, for example `https://company.okta.com/oauth2/default`.
-- Register the applications described in Section 3.1.
-- Configure application assignments and access policies.
-- Configure email inclusion if email is the ACL identity.
-- No custom cluster claim is required.
-
-#### Token Example
-
-```json
-{
-  "iss": "https://company.okta.com/oauth2/default",
-  "aud": "prod_ui_client",
-  "sub": "00u123456789",
-  "email": "alice@company.com",
-  "exp": 1796203600
-}
+```text
+https://company.okta.com/oauth2/aus_prod/.well-known/openid-configuration
 ```
 
-#### Temporal UI Configuration
+Custom Authorization Servers in production require the applicable Okta API Access Management entitlement. Confirm licensing and administrative approval before deployment.
+
+Official configuration references: [Create an authorization server][okta-create], [Configure an access policy][okta-policy], [API Access Management][okta-api].
+
+### 3.2 Solution A1 — Access Token with Resource Audience
+
+**Frontend bearer token: Access Token.** The UI still uses the ID Token for its OIDC login/session as appropriate.
+
+#### UI Server Configuration
+
+The UI selects the Authorization Server using its provider URL. The Client ID and Client Secret remain identical across clusters.
 
 ```bash
+# Prod UI Server
 TEMPORAL_AUTH_ENABLED=true
-TEMPORAL_AUTH_PROVIDER_URL=https://company.okta.com/oauth2/default
-TEMPORAL_AUTH_CLIENT_ID=prod_ui_client
-TEMPORAL_AUTH_USE_ID_TOKEN_AS_BEARER=true
+TEMPORAL_AUTH_PROVIDER_URL=https://company.okta.com/oauth2/aus_prod
+TEMPORAL_AUTH_CLIENT_ID=temporal_client
+TEMPORAL_AUTH_CALLBACK_URL=https://temporal-prod.company.com/auth/sso/callback
+TEMPORAL_AUTH_SCOPES=openid,profile,email
+TEMPORAL_AUTH_USE_ID_TOKEN_AS_BEARER=false
 ```
 
-The CLI login helper must select the ID Token from the token response.
-
-#### Frontend Configuration (Proposed Custom Schema)
-
-```yaml
-okta:
-  tokenType: id_token
-  issuer: https://company.okta.com/oauth2/default
-  jwksURL: https://company.okta.com/oauth2/default/v1/keys
-  allowedAudiences:
-    - prod_ui_client
-    - prod_cli_client
-  identityClaim: email
-```
-
-#### Validation and Implementation
-
-```python
-claims = validate_id_token_for_frontend(token)
-require(claims.iss == expected_issuer)
-require(valid_id_audience(claims, allowed_audiences))
-user_id = require_string_claim(claims, "email")
-return permission_model.get_permissions(user_id)
-```
-
-The validator must verify the signature, lifetime and ID Token profile. For multiple audiences, apply OIDC audience and authorized-party rules rather than blindly accepting any matching value. The OIDC client remains responsible for login-time checks, including nonce validation where applicable.
-
-| Incoming audience | Dev Frontend | Prod Frontend |
-|---|---|---|
-| `dev_ui_client` / `dev_cli_client` | Accept | Reject |
-| `prod_ui_client` / `prod_cli_client` | Reject | Accept |
-
-**Limitation:** ID Tokens are intended for OIDC clients rather than independent resource servers. This option is primarily for compatibility with existing deployments.
-
-### 3.3 Solution B: Access Token with Cluster-Specific Audience
-
-**Token type:** Access Token.
-
-**Design:** Create one Custom Authorization Server per cluster. Each has a distinct issuer, resource audience, signing-key boundary and access policies. UI and CLI may use different Client IDs while sharing the same resource audience.
-
-#### Okta Configuration
-
-Navigate to **Security → API → Authorization Servers → Add Authorization Server**.
-
-| Property | Dev | Prod |
-|---|---|---|
-| Name | temporal-dev | temporal-prod |
-| Audience | `api://temporal-dev` | `api://temporal-prod` |
-| Issuer path | `/oauth2/aus_dev` | `/oauth2/aus_prod` |
-| JWKS path | `/oauth2/aus_dev/v1/keys` | `/oauth2/aus_prod/v1/keys` |
-| Allowed clients | Dev UI / CLI | Prod UI / CLI |
-
-Configure access policies and rules for allowed clients, grant types, users and token lifetimes. Add an optional custom email claim when needed. Additional Custom Authorization Servers may have licensing implications.
+Supply the shared Client Secret using the existing secret-management mechanism. Dev uses the Dev provider URL and callback. These are documented Temporal UI settings; confirm the deployed version.
 
 #### Token Example
+
+Illustrative Prod Access Token payload (timestamps are examples):
 
 ```json
 {
   "iss": "https://company.okta.com/oauth2/aus_prod",
-  "aud": "api://temporal-prod",
-  "cid": "prod_ui_client",
+  "aud": "https://temporal-prod.company.com",
+  "cid": "temporal_client",
   "uid": "00u123456789",
   "sub": "alice@company.com",
+  "email": "alice@company.com",
+  "scp": ["openid", "profile", "email"],
+  "iat": 1796200000,
   "exp": 1796203600
 }
 ```
 
-#### Temporal UI Configuration
+The example assumes the optional Access Token `email` claim has been explicitly configured (Section 5). The `email` scope alone does not guarantee this claim appears in the Access Token.
 
-```bash
-TEMPORAL_AUTH_PROVIDER_URL=https://company.okta.com/oauth2/aus_prod
-TEMPORAL_AUTH_CLIENT_ID=prod_ui_client
-TEMPORAL_AUTH_USE_ID_TOKEN_AS_BEARER=false
-```
+#### Frontend Configuration
 
-UI and CLI both forward the Access Token.
-
-#### Frontend Configuration (Proposed Custom Schema)
+Proposed custom configuration, not a native Temporal configuration schema:
 
 ```yaml
 okta:
   tokenType: access_token
   issuer: https://company.okta.com/oauth2/aus_prod
   jwksURL: https://company.okta.com/oauth2/aus_prod/v1/keys
-  audience: api://temporal-prod
-  allowedClientIDs:
-    - prod_ui_client
-    - prod_cli_client
-  identityClaim: uid
+  audience: https://temporal-prod.company.com
+  clientID: temporal_client
+  identityClaim: email
 ```
 
-#### Validation and Implementation
+Validation: verify signature using the configured Prod JWKS, permitted algorithm, exact issuer, token lifetime, Access Token profile, exact cluster audience, shared `cid`, and required user identity. Reject a Dev token before ACL lookup. Validate `uid` for the human authentication path even if `email` is the ACL key.
 
-```python
-claims = validate_access_token(token)
-require(claims.iss == expected_issuer)
-require(audience_matches(claims.aud, expected_audience))
-if client_id_validation_enabled:
-    require(claims.cid in allowed_client_ids)
-user_id = require_string_claim(claims, "uid")
-return permission_model.get_permissions(user_id)
-```
+The resource audience is independent of the client ID. This is the preferred OAuth Resource Server design.
 
-The primary isolation mechanism is the resource-specific issuer and audience. Client ID validation is an additional restriction. Use trusted issuer-specific JWKS.
+#### Where the Access Token Audience Comes From
 
-| Incoming resource audience | Dev Frontend | Prod Frontend |
-|---|---|---|
-| `api://temporal-dev` | Accept | Reject |
-| `api://temporal-prod` | Reject | Accept |
+The Okta administrator sets the **Audience** field when creating or configuring each Custom Authorization Server. Okta uses that value as the default Access Token audience. See the official step-by-step instructions: [Create an authorization server — configuration steps][okta-create-server].
 
-### 3.4 Solution C: Access Token with Client ID Validation
+The UI Server selects the Authorization Server through `TEMPORAL_AUTH_PROVIDER_URL`; it does not need to send an additional audience parameter for this design. Under ordinary static audience configuration, multiple clusters sharing the same Authorization Server receive the same `iss` and `aud`. Different callback URIs do not automatically change the audience. A1 therefore requires a dedicated Authorization Server for each cluster that needs this isolation.
 
-**Token type:** Access Token.
+With a strict one-to-one mapping between clusters and Authorization Servers, signature and exact issuer validation already distinguish tokens issued by different servers. Nevertheless, validate `aud` as well: it identifies the intended resource and helps prevent ID Token substitution when the resource audience differs from the shared Client ID. See [Validate Access Tokens][okta-access-validation].
 
-**Design:** Use a shared Custom Authorization Server and distinct OIDC applications for each cluster. Access Tokens share the same issuer and audience, but contain different signed `cid` claims. Each Frontend maintains a cluster-specific Client ID allowlist.
+### 3.3 Solution A2 — ID Token with Cluster-Specific Issuer
 
-#### Okta Configuration
+**Frontend bearer token: ID Token.** Use the same Okta configuration as A1. The configured resource audience affects Access Tokens, not ID Tokens.
 
-| Property | Value |
-|---|---|
-| Authorization Server | Shared Temporal server |
-| Issuer | `https://company.okta.com/oauth2/default` |
-| Audience | `api://temporal` |
-| JWKS endpoint | `/oauth2/default/v1/keys` |
-| Applications | Separate Dev/Prod UI and CLI applications |
-
-Configure independent application assignments and access policies. If an existing shared Authorization Server serves other APIs, do not change its audience without assessing the impact; create a shared Temporal-specific server if necessary.
-
-#### How CID Is Generated
-
-`cid` is a built-in Okta Access Token claim. No custom claim configuration is required. Okta automatically generates a Client ID when an OIDC application is registered. The client supplies this ID during the OAuth flow, and Okta includes it in the signed Access Token after validating the request.
-
-For example, a UI authorization request includes:
-
-```http
-GET /oauth2/default/v1/authorize?client_id=prod_ui_client&response_type=code&scope=openid%20email&redirect_uri=...&state=...
-```
-
-This is an abbreviated request, not a complete OAuth implementation. For Device Authorization Flow, the CLI also supplies its registered Client ID during device authorization and token requests.
-
-A Client ID is public information, not a secret. The `cid` claim proves which registered client obtained the token according to Okta; it does not prove that the current API request originates from that client process.
-
-#### Token Example
-
-```json
-{
-  "iss": "https://company.okta.com/oauth2/default",
-  "aud": "api://temporal",
-  "cid": "prod_ui_client",
-  "uid": "00u123456789",
-  "sub": "alice@company.com",
-  "exp": 1796203600
-}
-```
-
-#### Temporal UI Configuration
+#### UI Server Configuration
 
 ```bash
-TEMPORAL_AUTH_PROVIDER_URL=https://company.okta.com/oauth2/default
-TEMPORAL_AUTH_CLIENT_ID=prod_ui_client
-TEMPORAL_AUTH_USE_ID_TOKEN_AS_BEARER=false
-```
-
-#### Frontend Configuration (Proposed Custom Schema)
-
-```yaml
-okta:
-  tokenType: access_token
-  issuer: https://company.okta.com/oauth2/default
-  jwksURL: https://company.okta.com/oauth2/default/v1/keys
-  audience: api://temporal
-  allowedClientIDs:
-    - prod_ui_client
-    - prod_cli_client
-  identityClaim: uid
-```
-
-#### Validation and Implementation
-
-```python
-claims = validate_access_token(token)
-require(claims.iss == expected_issuer)
-require(audience_matches(claims.aud, expected_audience))
-require(claims.cid in allowed_client_ids)
-user_id = require_string_claim(claims, "uid")
-return permission_model.get_permissions(user_id)
-```
-
-| Incoming CID | Dev Frontend | Prod Frontend |
-|---|---|---|
-| `dev_ui_client` / `dev_cli_client` | Accept | Reject |
-| `prod_ui_client` / `prod_cli_client` | Reject | Accept |
-| Unknown or missing CID | Reject | Reject |
-
-CID identifies the client rather than the resource. This approach provides logical cluster isolation only when each Client ID is bound to a single isolation domain. Maintain disjoint allowlists and enforce Okta application assignments and issuance policies.
-
-Official reference: [Validate Access Tokens in Go](https://developer.okta.com/docs/guides/validate-access-tokens/go/main/).
-
-### 3.5 Solution D1: Access Token with Custom Cluster Claim
-
-**Token type:** Access Token.
-
-**Design:** Use a shared Custom Authorization Server and derive a custom `temporal_cluster` claim from administrator-controlled application profile attributes. Move the client-to-cluster mapping from Temporal into Okta.
-
-#### Okta Configuration
-
-1. Create independent OIDC applications as described in Section 3.1.
-2. Configure application profile attributes using the Okta Apps API. The following is a profile fragment, not a complete application update request:
-
-```json
-{
-  "profile": {
-    "temporal_cluster": "prod"
-  }
-}
-```
-
-| Application | Profile attribute `temporal_cluster` |
-|---|---|
-| Dev UI / CLI | `dev` |
-| Prod UI / CLI | `prod` |
-
-3. Navigate to **Security → API → Authorization Servers → Claims → Add Claim**.
-
-| Setting | Value |
-|---|---|
-| Name | `temporal_cluster` |
-| Include in token type | Access Token |
-| Value type | Expression |
-| Value | `app.profile.temporal_cluster` |
-| Include in | Any scope |
-
-4. Use **Token Preview** to verify claims for each application and token type. Also test actual UI and CLI token responses.
-
-Only trusted administrators may change the profile attribute. Users must not be able to choose an arbitrary cluster value in the token request.
-
-#### Token Example
-
-```json
-{
-  "iss": "https://company.okta.com/oauth2/default",
-  "aud": "api://temporal",
-  "cid": "prod_ui_client",
-  "uid": "00u123456789",
-  "sub": "alice@company.com",
-  "temporal_cluster": "prod",
-  "exp": 1796203600
-}
-```
-
-The custom claim does not replace `aud` or `cid`.
-
-#### Temporal UI Configuration
-
-```bash
-TEMPORAL_AUTH_PROVIDER_URL=https://company.okta.com/oauth2/default
-TEMPORAL_AUTH_CLIENT_ID=prod_ui_client
-TEMPORAL_AUTH_USE_ID_TOKEN_AS_BEARER=false
-```
-
-No additional cluster parameter is required in the OAuth request.
-
-#### Frontend Configuration (Proposed Custom Schema)
-
-```yaml
-okta:
-  tokenType: access_token
-  issuer: https://company.okta.com/oauth2/default
-  jwksURL: https://company.okta.com/oauth2/default/v1/keys
-  audience: api://temporal
-  expectedCluster: prod
-  identityClaim: uid
-```
-
-#### Validation and Implementation
-
-```python
-claims = validate_access_token(token)
-require(claims.iss == expected_issuer)
-require(audience_matches(claims.aud, expected_audience))
-require(claims.temporal_cluster == expected_cluster)
-if client_id_validation_enabled:
-    require(claims.cid in allowed_client_ids)
-user_id = require_string_claim(claims, "uid")
-return permission_model.get_permissions(user_id)
-```
-
-| Cluster claim | Dev Frontend | Prod Frontend |
-|---|---|---|
-| `dev` | Accept | Reject |
-| `prod` | Reject | Accept |
-| Unknown or missing | Reject | Reject |
-
-Adding clients does not require Frontend configuration updates if no additional CID allowlist is used. Incorrect profile configuration can compromise isolation; changing a profile does not immediately invalidate previously issued tokens.
-
-Official technical basis: [Customize tokens with custom claims](https://developer.okta.com/docs/guides/customize-tokens-returned-from-okta/main/), particularly the sections on adding custom claims and including app-specific information in a custom claim. See also [Okta Apps API](https://developer.okta.com/docs/api/openapi/okta-management/management/tag/Application/).
-
-### 3.6 Solution D2: ID Token with Custom Cluster Claim
-
-**Token type:** ID Token.
-
-**Design:** Combine Solution A with a custom cluster claim. Validate both the application-specific audience and the cluster claim. The standard audience remains the OIDC Client ID.
-
-#### Okta Configuration
-
-Use the same Application Profile setup as D1, but configure an ID Token claim:
-
-| Setting | Value |
-|---|---|
-| Name | `temporal_cluster` |
-| Include in token type | ID Token |
-| Inclusion | Always |
-| Value type | Expression |
-| Value | `app.profile.temporal_cluster` |
-| Scope inclusion | Any scope, where applicable |
-
-Use Token Preview and actual login responses to confirm the claim is included.
-
-#### Token Example
-
-```json
-{
-  "iss": "https://company.okta.com/oauth2/default",
-  "aud": "prod_ui_client",
-  "sub": "00u123456789",
-  "email": "alice@company.com",
-  "temporal_cluster": "prod",
-  "exp": 1796203600
-}
-```
-
-#### Temporal UI Configuration
-
-```bash
-TEMPORAL_AUTH_PROVIDER_URL=https://company.okta.com/oauth2/default
-TEMPORAL_AUTH_CLIENT_ID=prod_ui_client
+# Prod UI Server
+TEMPORAL_AUTH_ENABLED=true
+TEMPORAL_AUTH_PROVIDER_URL=https://company.okta.com/oauth2/aus_prod
+TEMPORAL_AUTH_CLIENT_ID=temporal_client
+TEMPORAL_AUTH_CALLBACK_URL=https://temporal-prod.company.com/auth/sso/callback
+TEMPORAL_AUTH_SCOPES=openid,profile,email
 TEMPORAL_AUTH_USE_ID_TOKEN_AS_BEARER=true
 ```
 
-#### Frontend Configuration (Proposed Custom Schema)
+#### Token Example
+
+```json
+{
+  "iss": "https://company.okta.com/oauth2/aus_prod",
+  "aud": "temporal_client",
+  "sub": "00u123456789",
+  "email": "alice@company.com",
+  "iat": 1796200000,
+  "exp": 1796203600
+}
+```
+
+#### Frontend Configuration
+
+Proposed custom configuration:
 
 ```yaml
 okta:
   tokenType: id_token
-  issuer: https://company.okta.com/oauth2/default
-  jwksURL: https://company.okta.com/oauth2/default/v1/keys
-  allowedAudiences:
-    - prod_ui_client
-    - prod_cli_client
-  expectedCluster: prod
+  issuer: https://company.okta.com/oauth2/aus_prod
+  jwksURL: https://company.okta.com/oauth2/aus_prod/v1/keys
+  audience: temporal_client
   identityClaim: email
 ```
 
-#### Validation and Implementation
+Validation: verify signature using the configured Prod JWKS, permitted algorithm, exact Prod issuer, lifetime, ID Token profile, client audience, and required identity. For this deployment expect the shared Client ID as the sole audience. The UI, as the OIDC client, must perform login-time OIDC checks, including state and applicable nonce validation; Frontend cannot reconstruct the original login nonce independently.
 
-```python
-claims = validate_id_token_for_frontend(token)
-require(claims.iss == expected_issuer)
-require(valid_id_audience(claims, allowed_audiences))
-require(claims.temporal_cluster == expected_cluster)
-user_id = require_string_claim(claims, "email")
-return permission_model.get_permissions(user_id)
+The ID Token audience is identical across clusters. **The issuer is the decisive cluster identifier**, reinforced by issuer-specific signing keys. Do not use a combined unrestricted JWKS trust pool as a substitute for issuer validation.
+
+This option preserves the existing ID Token and email-based ACL design, but ID Tokens are not the recommended API access credential. See [Validate ID tokens][okta-id-validation].
+
+### 3.4 A1 and A2 — Cross-Cluster Behavior
+
+| Property | Dev ID Token | Prod ID Token | Dev Access Token | Prod Access Token |
+|---|---|---|---|---|
+| `iss` suffix | `/aus_dev` | `/aus_prod` | `/aus_dev` | `/aus_prod` |
+| `aud` | `temporal_client` | `temporal_client` | Dev resource URL | Prod resource URL |
+| Signing key domain | Dev | Prod | Dev | Prod |
+
+Both Dev tokens must be rejected by the corresponding Prod validator. For A2, a successful audience check alone proves nothing about the cluster; exact issuer validation is mandatory.
+
+```mermaid
+sequenceDiagram
+    participant B as User Browser
+    participant UI as Prod UI Server
+    participant O as Prod Okta Authorization Server
+    participant F as Prod Frontend
+    participant ACL as Cassandra ACL
+    B->>UI: Sign in
+    UI-->>B: Redirect to Prod issuer authorize endpoint
+    B->>O: Shared client ID + Prod callback + OIDC scopes
+    O-->>B: Redirect to Prod callback with authorization code
+    B->>UI: Callback with code and state
+    UI->>O: Exchange code at Prod token endpoint
+    O-->>UI: ID Token and Access Token signed by Okta
+    UI->>F: API request with configured bearer token
+    F->>F: Verify signature with Prod JWKS; validate issuer and audience
+    F->>F: Extract verified user identity
+    F->>ACL: Retrieve user and group permissions
+    ACL-->>F: ACL permissions
+    F-->>UI: Authorization result
 ```
 
-| Audience | Cluster claim | Prod Frontend |
+Diagram is a proposed architecture, not an official Okta diagram.
+
+## 4. Solution B — One Authorization Server with Callback-Based Token Binding
+
+### 4.1 Why a Regular Custom Claim Is Insufficient
+
+Both ID Tokens and Access Tokens support custom claims on a Custom Authorization Server. However, an expression needs a trusted source of cluster-specific information.
+
+| Expression | Data source | Distinguishes clusters with one Application? |
 |---|---|---|
-| `prod_ui_client` | `prod` | Accept |
-| `prod_cli_client` | `prod` | Accept |
-| `prod_ui_client` | `dev` | Reject |
-| `dev_ui_client` | `prod` | Reject |
-| `prod_ui_client` | Missing | Reject |
+| `user.email` | User profile | No |
+| `app.clientId` | Registered OAuth client | No |
+| `app.profile.temporal_cluster` | Registered Application profile | No |
+| `"prod"` | Static value | Only if configured separately for each Authorization Server |
+| `access.scope` | Granted scopes | Only when clients request different scopes; not callback-derived |
+| `request.redirect_uri` | Hypothetical request property | No documented support in ordinary Okta EL |
 
-D2 adds another cluster-binding constraint but retains ID Token limitations for resource-server access. Prefer D1 for new API authentication designs.
+A shared Application has a shared profile. Preconfiguring a map of callback URIs in that profile does not enable ordinary Okta EL to select the current callback, because the documented OAuth/OIDC expression context does not expose a general request object or the actual `redirect_uri`.
 
-In all examples, acceptance means passing authentication and cluster checks, not being granted Temporal permissions.
+See [Okta Expression Language][okta-el] and [Customize tokens with custom claims][okta-claims]. This is a documentation-based limitation, not an assertion that every possible private or future Okta feature has been ruled out.
 
-## 4. Solution Comparison
+### 4.2 Common Inline Hook Configuration
 
-### 4.1 Functional Comparison
+Use one shared Custom Authorization Server and the same OIDC Application. Register every cluster's exact callback URI in the Application.
 
-| Property | A | B | C | D1 | D2 |
-|---|---|---|---|---|---|
-| Token type | ID Token | Access Token | Access Token | Access Token | ID Token |
-| Authorization Server | Shared | Per cluster | Shared | Shared | Shared |
-| Audience | Client ID | Cluster resource | Shared resource | Shared resource | Client ID |
-| Cluster binding | `aud` | `iss` + `aud` | `cid` | Custom claim | `aud` + custom claim |
-| Custom cluster claim | No | No | No | Yes | Yes |
-| Client allowlist | As audiences | Optional | Required | Optional | As audiences |
-| Separate signing-key boundary | No | Yes | No | No | No |
-| Access Token resource-server model | No | Yes | Yes | Yes | No |
-| Resource-specific standard audience | No | Yes | No | No | No |
-| Okta configuration complexity | Low | High | Low | Medium | Medium |
-| Additional Frontend cluster logic | Audience allowlist | Minimal | CID validation | Custom claim validation | Audience + custom claim |
+Deploy an authenticated HTTPS Token Inline Hook service. Register it in Okta and associate it with the appropriate Authorization Server access policy rule using the [official implementation guide][okta-hook].
 
-### 4.2 Pros and Cons
+The UI requires only its normal OIDC configuration: common provider URL, shared Client ID and secret, cluster-specific callback URL, and standard OIDC scopes. It does not need to modify or re-sign tokens.
 
-| Solution | Pros | Cons |
+```bash
+# Prod UI Server, shared Authorization Server
+TEMPORAL_AUTH_ENABLED=true
+TEMPORAL_AUTH_PROVIDER_URL=https://company.okta.com/oauth2/default
+TEMPORAL_AUTH_CLIENT_ID=temporal_client
+TEMPORAL_AUTH_CALLBACK_URL=https://temporal-prod.company.com/auth/sso/callback
+TEMPORAL_AUTH_SCOPES=openid,profile,email
+```
+
+Choose `TEMPORAL_AUTH_USE_ID_TOKEN_AS_BEARER` according to B1 or B2 below.
+
+The hook maintains a trusted server-side mapping:
+
+```yaml
+callbackMapping:
+  https://temporal-dev.company.com/auth/sso/callback: https://temporal-dev.company.com
+  https://temporal-prod.company.com/auth/sso/callback: https://temporal-prod.company.com
+```
+
+Okta's [support article on request-based hook customization][okta-hook-request] specifically covers Authorization Code Flow and renewal. It shows the original authorization callback in a refresh example at `data.context.protocol.originalGrant.authorization.redirect_uri`, and a request URL under `data.context.request.url.value` in the sample payload. Confirm the actual field paths and semantics for initial code exchange and refresh in the target Okta org; do not assume that the `/token` URL itself contains the callback or that a caller-supplied extra query parameter is trusted grant metadata.
+
+Hook logic:
+
+1. Authenticate the incoming hook request and validate expected issuer/client context.
+2. Obtain the callback from the validated authorization-code grant context; on refresh, use the original authorization grant's callback.
+3. Require a single unambiguous exact allowlist match. Reject or leave the token unusable if the callback is missing, unknown, inconsistent, or cannot be recovered from trusted context.
+4. Return the selected patch command to Okta.
+5. Okta applies the patch and signs the final token with its own signing key.
+
+**The Hook service does not sign JWTs and does not need Okta's private key.** Existing issuer-specific JWKS verification covers the custom claim or modified audience as part of the final signed payload.
+
+### 4.3 Solution B1 — Callback URI as a Custom Claim
+
+**Frontend bearer token: Access Token (preferred) or ID Token (compatibility).**
+
+Configure the Hook to add a `callback_uri` claim. Example response for an Access Token:
+
+```json
+{
+  "commands": [
+    {
+      "type": "com.okta.access.patch",
+      "value": [
+        {
+          "op": "add",
+          "path": "/claims/callback_uri",
+          "value": "https://temporal-prod.company.com/auth/sso/callback"
+        }
+      ]
+    }
+  ]
+}
+```
+
+For an ID Token, use `com.okta.identity.patch`. If both token types need the claim, return the appropriate commands for the tokens being issued. Do not define a permissive static fallback for `callback_uri`.
+
+Example final Access Token payload (abridged):
+
+```json
+{
+  "iss": "https://company.okta.com/oauth2/default",
+  "aud": "https://temporal.company.com",
+  "cid": "temporal_client",
+  "uid": "00u123456789",
+  "email": "alice@company.com",
+  "callback_uri": "https://temporal-prod.company.com/auth/sso/callback"
+}
+```
+
+Example final ID Token payload (abridged):
+
+```json
+{
+  "iss": "https://company.okta.com/oauth2/default",
+  "aud": "temporal_client",
+  "sub": "00u123456789",
+  "email": "alice@company.com",
+  "callback_uri": "https://temporal-prod.company.com/auth/sso/callback"
+}
+```
+
+The examples omit standard lifetime claims for brevity. Real tokens must satisfy all validation checks.
+
+#### Frontend Configuration
+
+```yaml
+# Proposed custom schema; Access Token variant
+okta:
+  tokenType: access_token
+  issuer: https://company.okta.com/oauth2/default
+  jwksURL: https://company.okta.com/oauth2/default/v1/keys
+  audience: https://temporal.company.com
+  clientID: temporal_client
+  expectedCallbackURI: https://temporal-prod.company.com/auth/sso/callback
+  identityClaim: email
+```
+
+For the ID Token variant, set `tokenType: id_token`, set `audience: temporal_client`, and select ID Token forwarding in the UI. Use the corresponding ID Token validation profile.
+
+After verifying signature, issuer, token profile, lifetime and audience, require the signed `callback_uri` to exactly match the locally configured URI. Missing or mismatched claims must result in rejection before Cassandra lookup. Validate `cid` and user-bound `uid` on the Access Token path.
+
+### 4.4 Solution B2 — Dynamic Access Token Audience
+
+**Frontend bearer token: Access Token only.**
+
+Okta documents that Token Inline Hooks can modify `aud` in Access Tokens but not in ID Tokens. See [Okta Token Hook response model][okta-hook-patch]. This feature must be verified end-to-end in the target org, including initial issuance and refresh.
+
+Configure the shared Authorization Server with a default audience that no Temporal cluster accepts, such as `https://unbound.temporal.company.com`. The Hook maps the trusted callback URI to the intended resource audience.
+
+```json
+{
+  "commands": [
+    {
+      "type": "com.okta.access.patch",
+      "value": [
+        {
+          "op": "replace",
+          "path": "/claims/aud",
+          "value": "https://temporal-prod.company.com"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Example resulting Access Token payload (abridged):
+
+```json
+{
+  "iss": "https://company.okta.com/oauth2/default",
+  "aud": "https://temporal-prod.company.com",
+  "cid": "temporal_client",
+  "uid": "00u123456789",
+  "email": "alice@company.com"
+}
+```
+
+#### Frontend Configuration
+
+```yaml
+# Proposed custom schema
+okta:
+  tokenType: access_token
+  issuer: https://company.okta.com/oauth2/default
+  jwksURL: https://company.okta.com/oauth2/default/v1/keys
+  audience: https://temporal-prod.company.com
+  clientID: temporal_client
+  identityClaim: email
+```
+
+Set `TEMPORAL_AUTH_USE_ID_TOKEN_AS_BEARER=false` in the UI. Validate the exact resource audience after normal JWT validation. Unlike B1, no extra callback claim needs to be validated at Frontend. The underlying issuer and signing keys remain shared.
+
+### 4.5 Inline Hook Flow and Failure Handling
+
+```mermaid
+sequenceDiagram
+    participant B as User Browser
+    participant UI as Prod UI Server
+    participant O as Shared Okta Authorization Server
+    participant H as Token Inline Hook Service
+    participant F as Prod Frontend
+    B->>UI: Sign in
+    UI-->>B: Redirect with shared client ID and Prod callback
+    B->>O: Authorization request
+    O-->>B: Authorization code via registered callback
+    B->>UI: Callback with code
+    UI->>O: Exchange code
+    O->>H: Token issuance context
+    H->>H: Validate hook and map original callback
+    H-->>O: Patch callback_uri or Access Token aud
+    O->>O: Apply patch and sign final JWT
+    O-->>UI: Signed token
+    UI->>F: API request with bearer token
+    F->>F: Verify Okta signature and cluster binding
+    F-->>UI: Reject or proceed to ACL
+```
+
+Okta documents that a Token Inline Hook failure can result in issuance of the original unmodified token. Therefore, do not rely on the Hook alone to deny access. Enforce fail-closed behavior at Frontend:
+
+- B1: reject a token without the expected signed callback claim.
+- B2: reject the shared default/unbound audience everywhere.
+- Ensure a refresh cannot change the original cluster binding or silently inherit an unsafe claim if the Hook fails. Test actual refresh behavior; if safe renewal cannot be demonstrated, disable that renewal path and require reauthentication.
+- Secure and monitor the Hook as a critical login dependency. Do not log tokens, authorization codes or secrets.
+- Never derive the expected cluster from an untrusted incoming token or request header.
+
+Callback binding associates a token with a registered OAuth return destination. It does not authenticate the physical UI Server instance. All registered callback URIs and shared credentials remain part of the same client trust boundary.
+
+## 5. User Identity and Custom Claims
+
+The cluster binding establishes whether the current Frontend may consume a token. Cassandra ACL establishes what the authenticated user may do.
+
+| Claim | Use | Consideration |
 |---|---|---|
-| A: ID Token Audience | Simple configuration; built-in client audience; convenient profile extraction; compatible with existing ID Token forwarding. | ID Token is not intended for API access; UI and CLI require distinct accepted audiences; login-context and token-substitution considerations. |
-| B: Dedicated Authorization Server | Standard resource-level isolation; unique issuer and audience; separate signing keys and policies; multiple clients share a resource audience. | More Authorization Servers; administration and policy duplication; possible licensing costs. |
-| C: Access Token CID | Shared Authorization Server; built-in CID; no custom cluster claim; simple implementation; independent application assignments. | Client-level rather than resource-level isolation; maintain disjoint Client ID allowlists; shared issuer and signing-key boundary. |
-| D1: Access Token Custom Claim | Explicit cluster identifier; centralized mapping in Okta; adding clients may not require Frontend changes; Access Token usage. | Additional claim and profile configuration; trust in correct Okta administration; shared issuer and signing-key boundary. |
-| D2: ID Token Custom Claim | Explicit cluster identifier; additional cluster constraint; compatible with existing ID Token forwarding. | Retains ID Token limitations; requires audience and custom claim checks; extra configuration and limited benefit over A. |
+| `email` | Existing human-readable ACL user ID | May change or be reassigned |
+| `uid` | Stable Okta user identifier in a user-bound Access Token | Prefer as canonical identity when the ACL schema can support it |
+| `sub` | OIDC subject | Do not assume identical semantics across ID and Access Tokens; standard OIDC identity is issuer + subject |
 
-### 4.3 Configuration Scalability
+### 5.1 Configure an Email Claim
 
-Assuming N clusters, one UI and one CLI application per cluster, and independent Client IDs:
-
-| Configuration item | A | B | C | D1 | D2 |
-|---|---|---|---|---|---|
-| Authorization Servers | 1 | N | 1 | 1 | 1 |
-| OIDC Applications | 2N | 2N | 2N | 2N | 2N |
-| Resource audiences | N/A | N | 1 | 1 | N/A |
-| Custom cluster claim definitions | 0 | 0 | 0 | 1 | 1 |
-| Application profile cluster attributes | 0 | 0 | 0 | 2N | 2N |
-| Required Frontend client/audience allowlist entries | 2N | Optional | 2N | Optional | 2N |
-
-For 10 clusters, B requires 10 Authorization Servers; the other approaches require one shared server under these assumptions. All use 20 applications. These counts exclude existing enterprise infrastructure and optional identity claims.
-
-## 5. User Identity and Cassandra ACL Integration
-
-Cluster binding establishes whether a token is acceptable at the current Frontend. Identity extraction determines whose permissions should be loaded. Authorization determines whether an operation is permitted.
-
-| Claim | Example | Pros | Cons |
-|---|---|---|---|
-| `uid` | `00u123456789` | Stable Okta user identifier | Not human-readable |
-| `sub` | `alice@company.com` | Built-in claim | Meaning differs between ID and Access Tokens; Access Token subject is configurable |
-| `email` | `alice@company.com` | Human-readable, convenient for GitOps ACL | May change or be reassigned; may require custom inclusion |
-
-Prefer a stable user identifier when practical. If the existing ACL uses email, add an explicit Access Token email claim. Requesting the `email` scope alone does not guarantee the Access Token contains email.
-
-### 5.1 Add Email to Access Tokens
-
-**Security → API → Authorization Servers → Claims → Add Claim**
+Both token types can be customized in a Custom Authorization Server. In **Security > API > Authorization Servers > Claims > Add Claim**, configure the following if the Access Token must carry email for the existing ACL:
 
 | Setting | Value |
 |---|---|
 | Name | `email` |
-| Include in token type | Access Token |
+| Token type | Access Token |
 | Value type | Expression |
 | Value | `user.email` |
-| Include in | Any scope |
+| Include in | Any scope (or appropriate configured scope) |
 
-This applies to B, C and D1. It avoids per-request UserInfo calls. ID Tokens can likewise include custom identity claims, such as `employee_id` derived from `user.employeeNumber`, if the attribute exists.
+For A1, configure this on each Authorization Server. For B1/B2, configure it on the shared Authorization Server. For ID Tokens, request the standard `email` scope and verify the actual claim is included; use the applicable claim configuration if necessary.
 
-### 5.2 ACL Lookup
+ID Tokens can also include custom user attributes or fixed administrator-defined values. The ordinary custom-claim mechanism cannot replace the standard ID Token client audience with a resource audience. The Hook can add an ID Token callback claim, but cannot rewrite its `aud` to a cluster resource URL.
+
+No UserInfo network call is needed during each Frontend request if the required identity is already included in a locally validated token.
+
+### 5.2 Cassandra ACL
+
+For the existing email-based ACL, use the verified email as `user_id` and set `user_type` to `Human` in the trusted mapping code.
 
 ```sql
 SELECT namespace, role_name
@@ -599,64 +498,29 @@ WHERE user_id = 'alice@company.com'
   AND user_type = 'Human';
 ```
 
-The PermissionModel combines direct user permissions and inherited group permissions. Okta does not need to store Temporal namespace roles.
+If migrating to stable Okta user IDs, define a common trusted identity domain across the Authorization Servers within the same Okta org. Avoid accidentally treating the same user as different people solely because the cluster-specific issuer differs, while preventing collisions across unrelated Okta organizations.
 
-### 5.3 Identity Domain
+## 6. Frontend Implementation
 
-For OIDC subject-based identity, use `(issuer, subject)`. If several Authorization Servers belong to the same Okta organization and share an ACL identity domain, a trusted organization identifier combined with `uid` may be more appropriate. Do not assume that ID Token `sub` and Access Token `sub` are equivalent. Define canonical identity mapping explicitly and avoid collisions between different Okta organizations.
+All options reuse the existing JWKS Provider. For A1/A2, change its trusted issuer-specific key source per cluster; for B1/B2, keep the shared issuer's key source. No new signing keys owned by Temporal are required.
 
-## 6. Temporal Frontend Implementation
-
-### 6.1 Request Flow
-
-```mermaid
-sequenceDiagram
-    participant C as UI Server or CLI
-    participant O as Okta
-    participant F as Temporal Frontend
-    participant P as PermissionModel
-    participant D as Cassandra ACL
-    participant A as Authorizer
-    C->>O: OAuth login and token request
-    O-->>C: ID Token and/or Access Token
-    C->>F: gRPC request with selected Bearer Token
-    F->>F: Verify signature, issuer, audience, lifetime and token profile
-    F->>F: Validate cluster binding and extract identity
-    alt Authentication or cluster validation fails
-        F-->>C: Reject request
-    else Verified human identity
-        F->>P: Get permissions for verified identity
-        P->>D: Query user and group permissions
-        D-->>P: ACL records
-        P-->>F: Effective permissions
-        F->>A: Evaluate namespace, role and API
-        A-->>F: Allow or deny
-        F-->>C: API result or permission denied
-    end
-```
-
-SPIRE workload authentication follows an independent validation path and converges at verified identity and permission retrieval. X.509-SVIDs do not carry a JWT audience; JWT-SVIDs use their own audience validation rules.
-
-### 6.2 Common Validation Requirements
-
-| Validation | Requirement |
+| Step | Required behavior |
 |---|---|
-| Signature | Verify with trusted issuer-specific JWKS |
-| Algorithm | Restrict to explicitly supported algorithms |
-| Issuer | Exact match against trusted configured issuer |
-| Audience | Validate expected resource or application audience |
-| Expiration | Require and reject expired tokens |
-| Not before | Validate when present |
-| Issued at | Require where applicable and reject unreasonable future timestamps |
-| Token profile | Enforce mutually exclusive ID/Access Token validation rules |
-| Cluster binding | Validate according to configured strategy |
-| Human identity | Require expected verified user identity; reject machine-only credentials |
+| 1. Authentication provider | Select the trusted Okta human-authentication path, separate from SPIRE |
+| 2. Signature | Validate JWT with configured issuer-bound JWKS and allowed algorithms |
+| 3. Standard claims | Require exact expected `iss`, correct `aud`, valid `exp`, reasonable `iat`, and `nbf` if present |
+| 4. Token profile | Enforce the locally configured ID or Access Token profile; Access Token path requires expected `cid` and user-bound `uid` |
+| 5. Cluster binding | A1/A2: issuer and expected audience; B1: additionally exact callback claim; B2: exact resource audience |
+| 6. Identity | Require configured identity claim; no fallback to unverified metadata |
+| 7. PermissionModel | Query Cassandra for verified human identity and group permissions |
+| 8. Authorizer | Permit only allowed namespace/API operations; fail closed on ACL failure |
 
-Select the expected token profile using trusted server configuration. Do not accept a token based on unverified claims. ID and Access Tokens may share signing keys; use distinct audience and required-claim rules to prevent token substitution. Do not assume a JWT header `typ` alone distinguishes token types.
+Use mutually exclusive ID and Access Token validation rules and non-overlapping expected audiences for the two token profiles. Do not accept an ID Token merely because it shares a signing key with an Access Token. Do not trust `jti` prefixes or header `typ` alone as universal token-type discriminators. Use a maintained JWT library and issuer-bound key configuration; refresh trusted JWKS on rotation or unknown key IDs, never fetch a key URL supplied by an untrusted token.
 
-### 6.3 Proposed Go Interfaces
+### 6.1 Proposed Go Integration
 
 ```go
+// Illustrative interfaces, not a complete implementation.
 type TokenValidator interface {
     Validate(ctx context.Context, rawToken string) (*VerifiedToken, error)
 }
@@ -666,233 +530,135 @@ type ClusterBindingValidator interface {
 }
 
 type IdentityExtractor interface {
-    Extract(token *VerifiedToken) (*Identity, error)
-}
-
-type PermissionModel interface {
-    GetPermissions(ctx context.Context, identity Identity) (*Permissions, error)
-}
-
-type VerifiedToken struct {
-    Issuer          string
-    Audiences       []string
-    Subject         string
-    ClientID        string
-    UserID          string
-    Email           string
-    TemporalCluster string
-    ExpiresAt       time.Time
+    Extract(token *VerifiedToken) (Identity, error)
 }
 ```
 
-| Implementation | Solution |
+Cluster binding policy is selected by local server configuration. Invoke it after cryptographic and standard-claim validation and before ACL lookup. Authentication failures should not reach the permission lookup; authorization failures should deny access. Confirm exact Temporal error mapping against the deployed server version.
+
+Temporal's default ClaimMapper has native audience validation configuration; however, the custom ClaimMapper must explicitly enforce the relevant issuer, token profile and cluster-binding requirements. Native configuration alone is not a substitute for the custom validation path. See [Temporal ClaimMapper source][temporal-mapper] and [Server configuration source][temporal-config].
+
+## 7. Comparison
+
+### 7.1 Functional Comparison
+
+| Property | A1 | A2 | B1 | B2 |
+|---|---|---|---|---|
+| Frontend token | Access | ID | Access or ID | Access |
+| Okta Applications | 1 | 1 | 1 | 1 |
+| Custom Authorization Servers | N | N | 1 | 1 |
+| Issuers / JWKS domains | N | N | 1 | 1 |
+| Access Token audience | Per cluster | Not used by Frontend | Shared | Per cluster via Hook |
+| ID Token audience | Not used by Frontend | Shared Client ID | Shared Client ID (ID variant) | Not used by Frontend |
+| Custom cluster claim | No | No | Yes | No |
+| Custom scope for cluster | No | No | No | No |
+| Extra Hook service | No | No | Yes | Yes |
+| Cluster-specific issuer validation | Yes | Yes | No | No |
+| Custom callback validation at Frontend | No | No | Yes | No |
+| Independent token signing boundary | Yes | Yes | No | No |
+| Uses intended OAuth API token type | Yes | No | Access variant only | Yes |
+| Deployment confidence | Documented configuration | Documented configuration; compatibility use | PoC required | PoC required |
+
+### 7.2 Pros and Cons
+
+| Solution | Pros | Cons |
+|---|---|---|
+| **A1 — Dedicated AS + Access Token** | Standard resource audience; separate issuer and keys; no extra service; normal UI configuration; clear API token semantics. | N Authorization Servers; policy/claim duplication; possible licensing cost; email claim may require configuration. |
+| **A2 — Dedicated AS + ID Token** | Preserves current ID Token and email extraction; separate issuer and keys; no Hook or cluster custom claim; minimal change to existing token selection. | ID Token is not intended as an API bearer credential; shared client audience requires explicit issuer validation; N Authorization Servers and possible licensing cost. |
+| **B1 — Callback URI + Custom Claim** | One Authorization Server; uses existing callback URI; supports both token types; retains Okta signing and JWKS. | Extra login-time dependency; custom claim validation; callback extraction and refresh need PoC; shared signing/client boundary; fail-closed handling required. |
+| **B2 — Callback URI + Dynamic Audience** | One Authorization Server; resource-specific audience; no callback claim check at Frontend; retains Okta signing and JWKS. | Access Token only; extra Hook service; audience rewrite and refresh need PoC; shared issuer and key boundary; unmodified default token must be unusable. |
+
+### 7.3 Excluded Approaches
+
+- Separate Applications per cluster, Client ID allowlists as cluster identifiers, and `app.profile.temporal_cluster`: incompatible with the single-Application requirement.
+- Cluster-specific scopes and scope-conditioned claims: deliberately excluded as candidate designs. Custom scopes are supported by Okta and could distinguish tokens when requested separately, but they do not establish callback-based or independent resource binding; the shared client can request another cluster's scope if policy permits.
+- Resource Indicators in ordinary Authorization Code Flow: excluded because support in the target Okta flow and UI is not established here.
+
+## 8. Security and Test Plan
+
+| Test | Expected result |
 |---|---|
-| IDAudienceValidator | A |
-| ResourceAudienceValidator | B |
-| ClientIDValidator | C |
-| ClusterClaimValidator | D1 |
-| IDClusterClaimValidator | D2 |
-
-### 6.4 Proposed Unified Configuration
-
-Example for Solution C:
-
-```yaml
-clusterID: temporal-prod
-authentication:
-  okta:
-    enabled: true
-    tokenType: access_token
-    issuer: https://company.okta.com/oauth2/default
-    jwks:
-      url: https://company.okta.com/oauth2/default/v1/keys
-      refreshInterval: 5m
-    validation:
-      allowedAlgorithms: [RS256]
-      clockSkew: 30s
-      audience: api://temporal
-    clusterBinding:
-      strategy: client_id
-      allowedClientIDs:
-        - prod_ui_client
-        - prod_cli_client
-    identity:
-      claim: email
-      userType: Human
-```
-
-| Strategy | Solution |
-|---|---|
-| `id_token_audience` | A |
-| `resource_audience` | B |
-| `client_id` | C |
-| `access_token_cluster_claim` | D1 |
-| `id_token_cluster_claim` | D2 |
-
-Example D1 binding fragment:
-
-```yaml
-clusterBinding:
-  strategy: access_token_cluster_claim
-  claim: temporal_cluster
-  expectedValue: prod
-```
-
-Example D2 binding fragment:
-
-```yaml
-validation:
-  allowedAudiences:
-    - prod_ui_client
-    - prod_cli_client
-clusterBinding:
-  strategy: id_token_cluster_claim
-  claim: temporal_cluster
-  expectedValue: prod
-```
-
-These are proposed custom schemas, not native Temporal configuration.
-
-### 6.5 Native Temporal Support
-
-Temporal Server provides audience validation in its default JWT ClaimMapper configuration. Example:
-
-```yaml
-global:
-  authorization:
-    jwtKeyProvider:
-      keySourceURIs:
-        - https://company.okta.com/oauth2/default/v1/keys
-      refreshInterval: 5m
-    claimMapper: default
-    authorizer: default
-    audience: api://temporal
-```
-
-Additional custom implementation is required for Cassandra ACL integration, independent Okta/SPIRE validation, client allowlists and custom cluster claims. Verify issuer enforcement, audience behavior and native configuration against the deployed Temporal version.
-
-### 6.6 Temporal UI Token Selection
-
-| Solution | `TEMPORAL_AUTH_USE_ID_TOKEN_AS_BEARER` |
-|---|---|
-| A | true |
-| B | false |
-| C | false |
-| D1 | false |
-| D2 | true |
-
-Verify environment variable support in the deployed UI Server version. For the CLI, explicitly select the corresponding token returned by the login helper.
-
-## 7. Security Considerations
-
-| Risk | Mitigation |
-|---|---|
-| Cross-cluster token usage | Validate cluster binding before ACL lookup |
-| Unrelated OAuth client | Validate client allowlist or trusted cluster mapping; restrict issuance |
-| Incorrect recipient | Validate audience |
-| Untrusted issuer | Validate issuer and bind it to trusted JWKS |
-| Token substitution | Use mutually exclusive token validation profiles |
-| Token modification | Verify JWT signature |
-| Token theft and replay | TLS, secure token storage and short token lifetimes |
-| Immediate revocation required | Consider token introspection or an explicit revocation mechanism |
-| JWKS outage or rotation | Cache trusted keys with bounded refresh and reject unverifiable tokens |
-| Missing cluster or identity claim | Reject |
-| Incorrect application mapping | Restrict and audit administrative configuration changes |
-| Email reassignment | Prefer stable user identifiers |
+| Prod token presented to Prod | Proceed to ACL only after all checks |
+| Dev token presented to Prod | Reject before ACL |
+| Wrong issuer, audience or signature | Reject |
+| Expired token / unsupported algorithm | Reject |
+| ID Token presented to Access Token validator (and vice versa) | Reject |
+| Missing required human identity / machine-only Access Token | Reject |
+| B1: absent, unknown or wrong callback claim | Reject |
+| B2: unmodified default audience | Reject |
+| B1/B2: Hook unavailable or returns invalid patch | No usable token for an incorrect cluster; confirm actual behavior |
+| B1/B2: refresh with original callback | Preserve original cluster binding |
+| B1/B2: missing original callback or attempted cluster switch on refresh | Reject or require reauthentication |
+| Valid token but missing ACL permissions | Deny operation |
 | ACL unavailable | Fail closed |
+| Signing key rotation | Accept valid tokens after trusted key refresh |
 
-Local JWT validation does not automatically detect revocation, assignment removal or Application Profile changes. Previously issued tokens may remain valid until expiration. CID validation does not sender-constrain a bearer token. Human authentication must reject machine-only tokens.
+Local JWT validation does not immediately detect revocation or account/application assignment changes. Use appropriate token lifetimes and consider introspection if immediate revocation is required. Access Tokens from the Okta Org Authorization Server are for Okta APIs, not Temporal's API; use a Custom Authorization Server.
 
-Use a Custom Authorization Server for Access Token-based solutions. Org Authorization Server Access Tokens are intended for Okta APIs and should not be independently validated by Temporal as application API credentials.
+Shared client credentials remain a common trust boundary in every solution. Separate Authorization Servers isolate issuer and signing domains but do not, by themselves, prohibit a holder of the shared client credentials from initiating an otherwise permitted authorization flow against another issuer. Callback-derived claims also do not prove the identity of a physical UI Server.
 
-## 8. Test Plan
+## 9. Recommendation and Open Items
 
-| Test case | Expected result |
-|---|---|
-| Valid Prod UI/CLI token → Prod Frontend | Proceed to ACL |
-| Valid Dev token → Prod Frontend | Reject |
-| Token from unrelated application | Reject under configured issuance/binding policy |
-| Incorrect issuer or audience | Reject |
-| Incorrect or missing CID in C | Reject |
-| Incorrect or missing cluster claim in D1/D2 | Reject |
-| Correct cluster claim but incorrect audience | Reject |
-| Modified, expired or unverifiable token | Reject |
-| Unsupported signing algorithm | Reject |
-| Missing identity claim | Reject |
-| ID Token substituted for Access Token, or vice versa | Reject |
-| Client Credentials token on human path | Reject |
-| Valid token without ACL permissions | Permission denied |
-| Valid token with read-only permissions | Allow permitted read operations only |
-| Cassandra unavailable | Fail closed |
-| JWKS temporarily unavailable | Use valid cached trusted keys where possible |
-| Signing key rotation | Refresh keys and accept verifiable tokens |
+1. **Preferred: A1 (Access Token + dedicated Authorization Server).** If Okta permits multiple Custom Authorization Servers, this is the cleanest resource-level design without a new service.
+2. **Compatibility alternative: A2 (ID Token + dedicated Authorization Server).** Use this if retaining ID Token forwarding and the current email-based ACL is important. Explicitly enforce issuer and client audience.
+3. **If only one Authorization Server is allowed:** evaluate B1 or B2 in a PoC. Prefer B2 if dynamic Access Token audience issuance and refresh are confirmed; choose B1 if retaining ID Tokens or an explicit callback claim is necessary.
 
-## 9. Recommendation
+Open items:
 
-- **Initial implementation: C.** Use Access Tokens, a shared Custom Authorization Server and cluster-specific CID allowlists. It minimizes Okta configuration changes without requiring custom cluster claims. Add an email claim if required by the current ACL.
-- **Preferred resource-level architecture: B.** Use dedicated Authorization Servers where stronger isolation, resource-specific audiences or independent signing keys and policies are required.
-- **Centralized mapping: D1.** Use a trusted custom cluster claim when mapping maintenance should be centralized in Okta rather than Frontend allowlists.
-- **Compatibility: A or D2.** Retain ID Token forwarding when necessary for an existing deployment. A is simpler; D2 adds a cluster claim but does not resolve the fundamental limitations of ID Tokens for API access.
+- Confirm Okta entitlement, ability to create additional Custom Authorization Servers, and policy administration rights.
+- Confirm actual token claims and issuer-specific JWKS in Dev/Prod.
+- Verify whether email or stable Okta UID is the desired ACL key.
+- Verify deployed Temporal UI and Server versions and existing explicit issuer validation.
+- For Hook options, capture initial authorization-code and refresh hook contexts; test patching, signing, audience validation, and failure cases before approving production use.
 
-| Requirement | Preferred solution |
-|---|---|
-| Minimal Okta configuration changes | C |
-| Standard resource-specific audience | B |
-| Separate signing-key boundaries | B |
-| Centralized cluster mapping | D1 |
-| Existing ID Token deployment | A |
-| Existing ID Token deployment with custom cluster claim | D2 |
-| No custom cluster claims | A, B, C |
-| Independent Cassandra ACL | All |
+All URLs, IDs and token payloads in this document are illustrative. Proposed Frontend YAML and Go interfaces are not native Temporal schemas or tested code. The Hook options are documented capabilities combined into a proposed design; they have not been tested in the company's Okta environment.
 
-## 10. Open Items and Assumptions
+## 10. Official References
 
-- Confirm Okta licensing and administration permissions for Custom Authorization Servers and custom claims.
-- Confirm whether an existing shared audience can be reused without affecting other services.
-- Inspect actual ID and Access Tokens for `uid`, `sub`, `email`, `aud` and `cid`.
-- Choose a canonical ACL identity and migration strategy if needed.
-- Confirm that application assignments, profile changes and issuance policies are independently controlled.
-- Confirm the CLI grant flow returns the selected token type.
-- Decide whether separate signing-key boundaries or immediate revocation are required.
-- Verify configuration names and default ClaimMapper behavior against deployed Temporal versions.
+### Okta — Authorization Servers and Validation
 
-All JWT payloads, Client IDs and issuer URLs are illustrative. Pseudocode and Go interfaces are proposed designs, not production-tested implementations. This document has not been tested against the company's actual Okta tenant or Temporal deployment.
+- [Authorization servers][okta-as]: server purpose, independent issuer and signing key, Org vs. Custom Authorization Server.
+- [API Access Management][okta-api]: using a single OAuth client with different Authorization Servers.
+- [Create an authorization server][okta-create]: configure audience, claims, scopes and access policies.
+- [Create an authorization server — configuration steps][okta-create-server]: specifically documents the Audience field used as the default Access Token audience (primary reference for Solution A1).
+- [Configure an access policy][okta-policy]: associate the shared Application with issuance policies.
+- [Validate Access Tokens][okta-access-validation]: Resource Server JWT and audience verification.
+- [Validate ID tokens][okta-id-validation]: issuer, client audience and OIDC validation requirements.
+- [OpenID Connect & OAuth 2.0 reference][okta-oauth]: ID/Access Token payloads and claim definitions.
 
-## 11. References
+### Okta — Custom Claims and Inline Hooks
 
-### 11.1 Okta Custom Claims and Application Profiles
+- [Customize tokens returned from Okta with custom claims][okta-claims]: adding claims to ID Tokens and Access Tokens.
+- [Okta Expression Language][okta-el]: supported user, application and granted-scope expressions; no documented general callback request object.
+- [Token Inline Hook implementation guide][okta-hook]: implement and configure the Hook service.
+- [Modify token claims based on authorize request parameters][okta-hook-request]: official request-context and refresh-grant examples; primary evidence for callback-based proposals.
+- [Token Hook response model][okta-hook-patch]: patch commands and documented Access Token `aud` modification capability (not ID Tokens).
+- [Inline hooks][okta-hook-concepts]: hook behavior, including returning the original token on certain failures.
+- [Hook security][okta-hook-security]: authenticate and secure hook requests.
+- [Authorization Code Flow][okta-code]: OAuth redirect and token exchange.
 
-- [Customize tokens returned from Okta with custom claims](https://developer.okta.com/docs/guides/customize-tokens-returned-from-okta/main/)
-  - Explains adding custom claims to both ID Tokens and Access Tokens.
-  - Covers claim inclusion, scope requirements and Token Preview.
-  - Relevant sections: **Add a custom claim to a token** and **Include app-specific information in a custom claim**.
-  - Primary technical basis for Solutions D1 and D2 and custom email claims.
-- [Okta Expression Language](https://developer.okta.com/docs/reference/okta-expression-language/)
-  - Reference for user and application attributes and expressions such as `user.email` and `app.profile.temporal_cluster`.
-- [Okta Apps API](https://developer.okta.com/docs/api/openapi/okta-management/management/tag/Application/)
-  - Reference for configuring application-specific profile attributes and maintaining trusted client-to-cluster mappings.
-- [Create an Authorization Server](https://developer.okta.com/docs/guides/customize-authz-server/main/)
-  - Configure resource audiences, custom claims, scopes and access policies. Technical basis for B, C, D1 and D2.
-- [Okta Authorization Servers](https://developer.okta.com/docs/concepts/auth-servers/)
-  - Org vs. Custom Authorization Servers, intended token consumers, customization capabilities and limitations.
+### Temporal
 
-### 11.2 Okta Token Validation and OAuth
+- [Web UI environment variables][temporal-ui]: provider URL, callback URL, scopes and bearer token selection.
+- [Server ClaimMapper source][temporal-mapper].
+- [Server configuration source][temporal-config].
 
-- [Validate Access Tokens (.NET)](https://developer.okta.com/docs/guides/validate-access-tokens/dotnet/main/): Resource-server JWT validation requirements.
-- [Validate Access Tokens (Go)](https://developer.okta.com/docs/guides/validate-access-tokens/go/main/): Go validation examples, including audience and Client ID.
-- [Validate ID Tokens](https://developer.okta.com/docs/guides/validate-id-tokens/main/): ID Token issuer, audience and nonce validation.
-- [OAuth and OIDC Token Claims](https://developer.okta.com/docs/api/openapi/okta-oauth/guides/overview/): Standard Okta token claims, including CID and UID.
-- [API Access Management](https://developer.okta.com/docs/concepts/api-access-management/): OAuth resources, scopes, claims and policies.
-- [Configure Access Policies](https://developer.okta.com/docs/guides/configure-access-policy/main/): Token issuance policies and rules.
-- [Device Authorization Grant](https://developer.okta.com/docs/guides/device-authorization-grant/main/): CLI authentication flow.
-- [OpenID Connect Core](https://openid.net/specs/openid-connect-core-1_0.html): ID Token semantics and validation.
-- [RFC 8725: JWT Best Current Practices](https://www.rfc-editor.org/rfc/rfc8725.html): Algorithm restrictions, audience validation and cross-JWT confusion.
-
-### 11.3 Temporal
-
-- [Temporal UI Authentication](https://github.com/temporalio/ui/blob/main/AUTHENTICATION.md): UI authentication and token forwarding.
-- [Temporal Web UI Configuration](https://docs.temporal.io/references/web-ui-configuration): UI configuration reference.
-- [Temporal UI Server](https://github.com/temporalio/ui-server): UI Server configuration and implementation source.
-- [Temporal ClaimMapper Source](https://github.com/temporalio/temporal/blob/main/common/authorization/claim_mapper.go): Default JWT ClaimMapper implementation.
-- [Temporal Configuration Source](https://github.com/temporalio/temporal/blob/main/common/config/config.go): Native authorization configuration.
-- [Temporal Service Configuration](https://docs.temporal.io/references/service-configuration): Server configuration reference.
+[okta-as]: https://developer.okta.com/docs/concepts/auth-servers/
+[okta-api]: https://developer.okta.com/docs/concepts/api-access-management/
+[okta-create]: https://developer.okta.com/docs/guides/customize-authz-server/main/
+[okta-create-server]: https://developer.okta.com/docs/guides/customize-authz-server/main/#create-an-authorization-server
+[okta-policy]: https://developer.okta.com/docs/guides/configure-access-policy/main/
+[okta-access-validation]: https://developer.okta.com/docs/guides/validate-access-tokens/dotnet/main/
+[okta-id-validation]: https://developer.okta.com/docs/guides/validate-id-tokens/main/
+[okta-oauth]: https://developer.okta.com/docs/api/openapi/okta-oauth/guides/overview
+[okta-claims]: https://developer.okta.com/docs/guides/customize-tokens-returned-from-okta/main/
+[okta-el]: https://developer.okta.com/docs/reference/okta-expression-language/#expressions-for-oauth-20-oidc-custom-claims
+[okta-hook]: https://developer.okta.com/docs/guides/token-inline-hook/main/
+[okta-hook-request]: https://support.okta.com/help/s/article/how-to-use-token-inline-hooks-to-add-modify-claims-based-on-parameters-included-in-an-authorize-request?language=en_US
+[okta-hook-patch]: https://developer.okta.com/okta-sdk-java/20.0.1/apidocs/com/okta/sdk/resource/model/TokenHookResponseCommandsInnerValueInner.html
+[okta-hook-concepts]: https://developer.okta.com/docs/concepts/inline-hooks/
+[okta-hook-security]: https://developer.okta.com/docs/guides/secure-hooks/main/
+[okta-code]: https://developer.okta.com/docs/guides/implement-grant-type/authcode/main/
+[temporal-ui]: https://docs.temporal.io/references/web-ui-environment-variables
+[temporal-mapper]: https://github.com/temporalio/temporal/blob/main/common/authorization/claim_mapper.go
+[temporal-config]: https://github.com/temporalio/temporal/blob/main/common/config/config.go
