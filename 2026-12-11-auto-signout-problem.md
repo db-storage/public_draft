@@ -329,6 +329,59 @@ Therefore, changing these parameters requires modifying or extending the UI impl
 
 ### 3.5 Root Cause: Permission Denied Triggers Login Redirect (I-2, I-3)
 
+
+### 3.5 Root Cause: Permission Denied Triggers Login Redirect (I-2, I-3)
+
+Temporal UI provides a shared error-handling mechanism for API requests.
+
+When an API returns Permission Denied (HTTP 403 Forbidden), both `handleError()` and `handleUnauthorizedOrForbiddenError()` invoke `redirectForbidden()`.
+
+```mermaid
+flowchart LR
+    A["Unauthorized Namespace<br/>or Nexus API Request"]
+    B["Permission Denied<br/>HTTP 403 Forbidden"]
+
+    subgraph EH["Shared Error Handling"]
+        direction TB
+        C["handleError()"]
+        D["handleUnauthorizedOrForbiddenError()"]
+        E["redirectForbidden()"]
+        C --> E
+        D --> E
+    end
+
+    F["Reset Last-used Namespace<br/>and Redirect to Login Page"]
+
+    A --> B
+    B --> C
+    B --> D
+    E --> F
+```
+
+Source: [handle-error.ts](https://github.com/temporalio/ui/blob/main/src/lib/utilities/handle-error.ts)
+
+Both error handlers contain the following logic:
+
+```typescript
+if (isForbidden(error) && isBrowser) {
+  redirectForbidden();
+}
+```
+
+The `redirectForbidden()` function performs the following actions when authentication is configured:
+
+```typescript
+lastUsedNamespace.set('default');
+window.location.assign(routeForLoginPage(FORBIDDEN_ERROR_MESSAGE));
+```
+
+This behavior is also explicitly covered by the upstream [unit tests](https://github.com/temporalio/ui/blob/main/src/lib/utilities/handle-error.test.ts).
+
+Therefore, I-2 and I-3 share the same root cause: the UI treats Permission Denied as a reason to redirect the user to the login page, rather than displaying a permission error and allowing the user to continue accessing authorized resources.
+
+Fixing the shared error-handling mechanism can address both issues without introducing feature-specific changes.
+
+
 The shared error-handling implementation contains two relevant entry points:
 
 - `handleError()`
