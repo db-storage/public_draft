@@ -4,16 +4,14 @@
 
 ### 1.1 Background
 
-Our self-hosted Temporal deployment implements fine-grained
-access control through:
+Our self-hosted Temporal deployment implements fine-grained access control through:
 
 - OIDC-based user authentication.
 - Custom ClaimMapper plugin.
 - Custom Authorizer plugin.
 - Namespace-level ACL and role-based authorization.
 
-To support UI initialization, our custom Authorizer explicitly
-allows the following cluster-scoped read-only APIs:
+To support UI initialization, our custom Authorizer explicitly allows the following cluster-scoped read-only APIs:
 
 - `ListNamespaces`
 - `GetClusterInfo`
@@ -23,41 +21,30 @@ This approach follows the official Temporal security recommendations.
 Reference:
 https://docs.temporal.io/self-hosted-guide/security#system-permissions
 
-However, several usability issues remain when authenticated users
-attempt to access resources or features for which they do not have
-sufficient permissions.
+However, several usability issues remain when authenticated users attempt to access resources or features for which they do not have sufficient permissions.
 
 ### 1.2 Observed Issues
 
-| ID | Issue | Current Behavior | Expected Behavior |
+| Issue ID | Issue | Current Behavior | Expected Behavior |
 |---|---|---|---|
-| P1 | Namespace visibility | Users can see namespaces they are not authorized to access | Ideally, display only authorized namespaces |
-| P2 | Unauthorized namespace access | Selecting an unauthorized namespace redirects the user to the login page | Display Permission Denied and allow navigation to other namespaces |
-| P3 | Unauthorized Nexus access | Clicking Nexus redirects the user to the login page | Display Permission Denied without interrupting the session |
-| P4 | Other unauthorized operations | Permission Denied may trigger the same login redirect | Reject the operation without interrupting the session |
-
-P1, P2 and P3 are observed issues in our deployment.
-
-P4 is a potential broader impact inferred from the shared UI
-error-handling implementation and requires regression testing.
+| I-1 | Namespace visibility | Users can see namespaces they are not authorized to access | Ideally, display only authorized namespaces |
+| I-2 | Unauthorized namespace access | Selecting an unauthorized namespace redirects the user to the login page | Display Permission Denied and allow navigation to other namespaces |
+| I-3 | Unauthorized Nexus access | Clicking Nexus redirects the user to the login page | Display Permission Denied without interrupting the session |
 
 ### 1.3 Problem Classification
 
-These issues can be classified into two independent categories:
+These observed issues can be classified into two independent categories:
 
-| Category | Related Issues | Description | Priority |
-|---|---|---|---|
-| Permission-aware resource visibility | P1 | UI displays resources without considering the user's effective permissions | P2 |
-| Permission-Denied handling | P2, P3, P4 | Authorization failures interrupt the authenticated UI session | P0 |
+| Category | Related Issues | Priority |
+|---|---|---|
+| Permission-aware resource visibility | I-1 | Low |
+| Unexpected login redirects on Permission Denied | I-2, I-3 | High |
 
 The second category is the primary concern.
 
-Displaying an unauthorized namespace or feature is acceptable
-for the initial release, provided that exposing its metadata
-is consistent with our security requirements.
+Displaying an unauthorized namespace or feature is acceptable for the initial release, provided that exposing its metadata is consistent with our security requirements.
 
-However, attempting to access an unauthorized resource should
-not interrupt the user's authenticated session.
+However, attempting to access an unauthorized resource should not interrupt the user's authenticated session.
 
 ### 1.4 Authentication vs. Authorization
 
@@ -66,13 +53,9 @@ not interrupt the user's authenticated session.
 | Authentication failure | UNAUTHENTICATED (16) | 401 Unauthorized | Authentication recovery or re-login |
 | Authorization failure | PERMISSION_DENIED (7) | 403 Forbidden | Display Permission Denied and preserve the session |
 
-Throughout this document, "Permission Denied" refers to
-resource-level authorization failures, normally represented
-by gRPC PERMISSION_DENIED and HTTP 403 Forbidden.
+Throughout this document, "Permission Denied" refers to resource-level authorization failures, normally represented by gRPC PERMISSION_DENIED and HTTP 403 Forbidden.
 
-An important compatibility issue is that Temporal Server may
-also use PERMISSION_DENIED for certain authentication-related
-failures. This is discussed in Section 3.7.
+An important compatibility issue is that Temporal Server may also use PERMISSION_DENIED for certain authentication-related failures. This is discussed in Section 3.7.
 
 
 ## 2. Design Principles
@@ -81,8 +64,7 @@ failures. This is discussed in Section 3.7.
 
 We should minimize modifications to Temporal open-source code.
 
-Ideally, the only internally maintained authorization-related
-implementations should be:
+Ideally, the only internally maintained authorization-related implementations should be:
 
 - Custom ClaimMapper plugin.
 - Custom Authorizer plugin.
@@ -94,13 +76,11 @@ We should avoid maintaining customized versions of:
 - Temporal UI Server.
 - Temporal Web UI.
 
-Any necessary modification outside the existing plugin architecture
-should be small, generic, and suitable for upstream contribution.
+Any necessary modification outside the existing plugin architecture should be small, generic, and suitable for upstream contribution.
 
 ### Principle 2: Prefer Configuration over Code Customization
 
-Whenever possible, use existing upstream configuration options
-instead of modifying source code.
+Whenever possible, use existing upstream configuration options instead of modifying source code.
 
 The preferred order is:
 
@@ -126,17 +106,13 @@ A UI behavior change must not:
 
 ### Principle 4: Prefer Generic Solutions
 
-A solution should address the shared root cause rather than
-introduce feature-specific workarounds for Namespace, Nexus,
-Workflow, Schedule, or other UI features.
+A solution should address the shared root cause rather than introduce feature-specific workarounds for Namespace, Nexus, Workflow, Schedule, or other UI features.
 
 ### Principle 5: Preserve Backward Compatibility
 
-If an upstream behavior change may affect existing deployments,
-it should preferably be configurable.
+If an upstream behavior change may affect existing deployments, it should preferably be configurable.
 
-Existing deployments should retain their current behavior unless
-they explicitly enable the new behavior.
+Existing deployments should retain their current behavior unless they explicitly enable the new behavior.
 
 
 ## 3. Investigation
@@ -148,42 +124,45 @@ Temporal Web UI consists of two logical components:
 - Browser-side UI implemented using Svelte and TypeScript.
 - UI Server implemented using Go.
 
-Both components are maintained in the `temporalio/ui` repository
-and are normally packaged into the same Docker image.
+Both components are maintained in the `temporalio/ui` repository and are normally packaged into the same Docker image.
 
 ```mermaid
-flowchart TB
+flowchart LR
     subgraph Browser["User Browser"]
+        direction TB
         UI["Temporal Web UI<br/>Svelte / TypeScript"]
         EH["Shared API Error Handlers"]
+        EH -->|Display error or redirect| UI
     end
 
     subgraph UIPod["Temporal UI Pod"]
-        UIS["UI Server<br/>Go"]
-        AUTH["OIDC Authentication<br/>Session and Token Management"]
-        GW["HTTP-to-gRPC API Gateway"]
-        UIS --- AUTH
-        UIS --- GW
+        direction TB
+        AUTH["OIDC Authentication<br/>Session / Token Management"]
+        GW["UI Server (Go)<br/>HTTP-to-gRPC Gateway"]
+        AUTH --- GW
     end
 
     subgraph Frontend["Temporal Frontend Service"]
+        direction TB
         CM["Custom ClaimMapper"]
         AZ["Custom Authorizer"]
         API["Temporal Workflow / Operator APIs"]
-
         CM --> AZ
         AZ -->|Allowed| API
     end
 
     ACL["ACL Permission Model"]
 
-    UI -->|HTTP REST Request| UIS
-    GW -->|gRPC Request with User Token| CM
-    AZ <-->|Permission Lookup| ACL
-    AZ -->|Permission Denied| GW
+    UI -->|HTTP REST request| GW
+    GW -->|gRPC request with user token| CM
+    AZ <-->|Permission lookup| ACL
+    AZ -->|gRPC PERMISSION_DENIED| GW
     GW -->|HTTP 403 Forbidden| EH
-    EH -->|Error Handling| UI
 ```
+
+The request flows from the browser through UI Server to Temporal Frontend. A denied authorization decision returns through the gateway to the browser's shared error handlers.
+
+The authorization decision remains entirely on the server side.
 
 Source repositories:
 
@@ -191,16 +170,14 @@ Source repositories:
 - [Temporal UI Server](https://github.com/temporalio/ui-server)
 - [Temporal Server](https://github.com/temporalio/temporal)
 
-The `temporalio/ui-server` repository is synchronized from the
-`server/` directory of the `temporalio/ui` repository.
+The `temporalio/ui-server` repository is synchronized from the `server/` directory of the `temporalio/ui` repository.
 
 UI-related changes should normally be contributed to `temporalio/ui`.
 
 
-### 3.2 Why All Namespaces Are Visible
+### 3.2 Why All Namespaces Are Visible (I-1)
 
-The custom Authorizer allows `ListNamespaces` so that users can
-successfully initialize and use Temporal UI.
+The custom Authorizer allows `ListNamespaces` so that users can successfully initialize and use Temporal UI.
 
 The UI retrieves namespaces through `fetchNamespaces()`.
 
@@ -220,12 +197,9 @@ const results = await paginated(
 );
 ```
 
-The UI does not evaluate our custom namespace-level ACL when
-constructing the namespace list.
+The UI does not evaluate our custom namespace-level ACL when constructing the namespace list.
 
-The standard Authorizer plugin determines whether an API request
-is allowed or denied. It does not provide a response-filtering
-mechanism for `ListNamespaces`.
+The standard Authorizer plugin determines whether an API request is allowed or denied. It does not provide a response-filtering mechanism for `ListNamespaces`.
 
 Consequently:
 
@@ -234,33 +208,24 @@ Consequently:
 - Namespace visibility does not imply namespace access permission.
 
 ```mermaid
-flowchart TB
-    A["User logs into Temporal UI"]
-    B["ListNamespaces"]
-    C["Custom Authorizer"]
-    D["Allow cluster-scoped metadata request"]
-    E["UI receives namespace list"]
-    F["Namespace selector"]
+flowchart LR
+    A["Authenticated user"] --> B["ListNamespaces"]
+    B --> C["Custom Authorizer<br/>Allows metadata request"]
+    C --> D["Namespace selector<br/>Displays returned namespaces"]
 
-    A --> B --> C --> D --> E --> F
+    D --> N1["Namespace A<br/>Authorized"]
+    D --> N2["Namespace B<br/>Not authorized"]
 
-    F --> N1["Namespace A<br/>Authorized"]
-    F --> N2["Namespace B<br/>Not Authorized"]
-    F --> N3["Namespace C<br/>Not Authorized"]
-
-    N1 --> R1["Resource API request allowed"]
-    N2 --> R2["Resource API request denied"]
-    N3 --> R3["Resource API request denied"]
+    N1 --> R1["Resource request allowed"]
+    N2 --> R2["Resource request denied"]
 ```
 
-Filtering the namespace list is a separate enhancement and is not
-required to fix the unexpected login redirect.
+Filtering the namespace list is a separate enhancement and is not required to fix the unexpected login redirect.
 
 
-### 3.3 Why Nexus Is Visible
+### 3.3 Why Nexus Is Visible (I-3)
 
-The Nexus navigation entry is controlled by the server's
-Nexus capability.
+The Nexus navigation entry is controlled by the server's Nexus capability.
 
 Source:
 
@@ -272,8 +237,7 @@ Relevant source code:
 hidden: !page.data?.systemInfo?.capabilities?.nexus,
 ```
 
-The menu visibility depends on whether the server supports Nexus,
-not whether the current user has permission to manage Nexus Endpoints.
+The menu visibility depends on whether the server supports Nexus, not whether the current user has permission to manage Nexus Endpoints.
 
 When a user opens the Nexus page, the UI requests Nexus Endpoints.
 
@@ -295,8 +259,7 @@ The underlying request corresponds to:
 OperatorService/ListNexusEndpoints
 ```
 
-The upstream API permission metadata defines Nexus Endpoint
-management APIs as cluster-scoped administrative operations.
+The upstream API permission metadata defines Nexus Endpoint management APIs as cluster-scoped administrative operations.
 
 Source:
 
@@ -312,16 +275,13 @@ Source:
 | UpdateNexusEndpoint | Cluster | Admin |
 | DeleteNexusEndpoint | Cluster | Admin |
 
-Our custom Authorizer determines the actual permissions in
-our deployment.
+Our custom Authorizer determines the actual permissions in our deployment.
 
-Denying Nexus Endpoint access for ordinary namespace-scoped users
-is expected.
+Denying Nexus Endpoint access for ordinary namespace-scoped users is expected.
 
 Redirecting those users to the login page is the undesired behavior.
 
-Note that Nexus Endpoint management and namespace-level Nexus
-operations are different authorization concerns.
+Note that Nexus Endpoint management and namespace-level Nexus operations are different authorization concerns.
 
 
 ### 3.4 Shared API Error Handling
@@ -344,8 +304,7 @@ By default:
 
 - `notifyOnError` is enabled.
 - The shared error handler is used.
-- Non-successful HTTP responses are propagated as errors unless
-  handled by a request-specific callback.
+- Non-successful HTTP responses are propagated as errors unless handled by a request-specific callback.
 
 Simplified logic:
 
@@ -363,17 +322,14 @@ try {
 
 These are internal TypeScript function parameters.
 
-They are not deployment-level configuration options that can be
-set through Helm, Kubernetes environment variables, or YAML.
+They are not deployment-level configuration options that can be set through Helm, Kubernetes environment variables, or YAML.
 
-Therefore, changing these parameters requires modifying or extending
-the UI implementation.
+Therefore, changing these parameters requires modifying or extending the UI implementation.
 
 
-### 3.5 Root Cause: Permission Denied Triggers Login Redirect
+### 3.5 Root Cause: Permission Denied Triggers Login Redirect (I-2, I-3)
 
-The shared error-handling implementation contains two relevant
-entry points:
+The shared error-handling implementation contains two relevant entry points:
 
 - `handleError()`
 - `handleUnauthorizedOrForbiddenError()`
@@ -382,8 +338,7 @@ Source:
 
 [src/lib/utilities/handle-error.ts](https://github.com/temporalio/ui/blob/main/src/lib/utilities/handle-error.ts)
 
-Both functions can invoke the shared `redirectForbidden()` function
-when an HTTP 403 response is received in the browser.
+Both functions can invoke the shared `redirectForbidden()` function when an HTTP 403 response is received in the browser.
 
 Relevant source excerpts:
 
@@ -393,9 +348,7 @@ if (isForbidden(error) && isBrowser) {
 }
 ```
 
-The `redirectForbidden()` implementation reads the UI settings,
-skips the redirect if settings exist but contain no auth configuration,
-and otherwise performs the following actions:
+The `redirectForbidden()` implementation reads the UI settings, skips the redirect if settings exist but contain no auth configuration, and otherwise performs the following actions:
 
 ```typescript
 lastUsedNamespace.set('default');
@@ -411,8 +364,7 @@ The current implementation:
 
 The source code confirms a login-page redirect.
 
-Whether this also clears the authentication cookies or invalidates
-the underlying OIDC session must be verified in our deployment.
+Whether this also clears the authentication cookies or invalidates the underlying OIDC session must be verified in our deployment.
 
 #### Current Request Flow
 
@@ -430,9 +382,7 @@ sequenceDiagram
     AZ-->>UIS: PERMISSION_DENIED (7)
     UIS-->>UI: HTTP 403 Forbidden
 
-    Note over UI: Shared error handler
-    Note over UI: redirectForbidden()
-    Note over UI: Reset last-used namespace
+    Note over UI: Shared error handler<br/>redirectForbidden()<br/>Reset last-used namespace
 
     UI-->>User: Redirect to login page
     User->>UI: Login again
@@ -453,13 +403,10 @@ The upstream tests explicitly verify that:
 - HTTP 401 triggers authentication redirection.
 - HTTP 403 triggers login-page redirection.
 - HTTP 403 resets the last-used namespace.
-- HTTP 403 still redirects to the login page when
-  `redirectToProvider` is enabled.
-- HTTP 403 does not redirect when the loaded settings have
-  no authentication configuration.
+- HTTP 403 still redirects to the login page when `redirectToProvider` is enabled.
+- HTTP 403 does not redirect when the loaded settings have no authentication configuration.
 
-This confirms that the behavior is intentionally implemented
-and tested rather than an accidental Nexus-specific bug.
+This confirms that the behavior is intentionally implemented and tested rather than an accidental Nexus-specific bug.
 
 
 ### 3.6 Existing Configuration Options
@@ -514,56 +461,43 @@ Auth
 └── MaxSessionDuration
 ```
 
-There is no dedicated configuration field controlling whether
-Permission Denied should trigger a login redirect.
+There is no dedicated configuration field controlling whether Permission Denied should trigger a login redirect.
 
-The Docker configuration exposes the existing authentication
-settings through environment variables.
+The Docker configuration exposes the existing authentication settings through environment variables.
 
 Source:
 
 [server/config/docker.yaml](https://github.com/temporalio/ui/blob/main/server/config/docker.yaml)
 
-The existing `redirectToProvider` setting controls the destination
-of authentication-related redirects.
+The existing `redirectToProvider` setting controls the destination of authentication-related redirects.
 
 It does not disable the Permission Denied redirect.
 
 #### Authentication Configuration Decision Flow
 
 ```mermaid
-flowchart TB
-    A["API request fails"]
-    B{"HTTP response status"}
+flowchart LR
+    A["API request fails"] --> B{"HTTP response status"}
 
-    A --> B
+    B -->|401 Unauthorized| C{"redirectToProvider enabled?"}
+    C -->|Yes| G["Redirect to identity provider"]
+    C -->|No| H["Redirect to UI login page"]
 
-    B -->|401 Unauthorized| C["Authentication redirect"]
-    B -->|403 Forbidden| D["redirectForbidden()"]
+    B -->|403 Forbidden| D["redirectForbidden()<br/>Reset last-used namespace"]
+    D --> J["Redirect to UI login page"]
+
     B -->|Other errors| E["Normal error handling"]
 
-    C --> F{"redirectToProvider enabled?"}
-    F -->|Yes| G["Redirect to identity provider"]
-    F -->|No| H["Redirect to UI login page"]
-
-    D --> I["Reset last-used namespace"]
-    I --> J["Redirect to UI login page"]
-
-    K["auth.redirectToProvider"]
-    K -.->|Controls| F
-
-    L["No existing setting controls this branch"]
-    L -.-> D
+    K["auth.redirectToProvider"] -.->|Controls| C
+    L["No existing setting controls<br/>the Permission Denied redirect"] -.-> D
 ```
 
-Therefore, changing `TEMPORAL_AUTH_REDIRECT_TO_PROVIDER` cannot
-resolve our problem.
+Therefore, changing `TEMPORAL_AUTH_REDIRECT_TO_PROVIDER` cannot resolve our problem.
 
 
 #### 3.6.2 Disabling Nexus
 
-Some Temporal Server versions support disabling Nexus through
-dynamic configuration:
+Some Temporal Server versions support disabling Nexus through dynamic configuration:
 
 ```yaml
 system.enableNexus:
@@ -581,11 +515,9 @@ Reference:
 
 https://docs.temporal.io/references/dynamic-configuration#nexus-settings
 
-In UI versions that use `capabilities.nexus` to control navigation,
-disabling the server capability may also hide the Nexus menu.
+In UI versions that use `capabilities.nexus` to control navigation, disabling the server capability may also hide the Nexus menu.
 
-The actual behavior should be verified against our deployed
-Server and UI versions.
+The actual behavior should be verified against our deployed Server and UI versions.
 
 This is not a general solution because:
 
@@ -606,13 +538,11 @@ For example:
 disableWriteActions: true
 ```
 
-This can reduce unauthorized write operations initiated through
-the UI.
+This can reduce unauthorized write operations initiated through the UI.
 
 However, it is not permission-aware.
 
-It may disable legitimate operations for authorized users while
-still allowing read-access failures.
+It may disable legitimate operations for authorized users while still allowing read-access failures.
 
 The following issues remain:
 
@@ -620,32 +550,25 @@ The following issues remain:
 - Unauthorized Nexus access.
 - Other unauthorized read operations.
 
-Therefore, these settings should only be used when the
-corresponding feature must be disabled for all UI users.
+Therefore, these settings should only be used when the corresponding feature must be disabled for all UI users.
 
 
 #### 3.6.4 Custom Authorizer Plugin
 
-The custom Authorizer can control which requests are allowed
-or denied.
+The custom Authorizer can control which requests are allowed or denied.
 
-It cannot directly control how the browser handles the resulting
-HTTP error.
+It cannot directly control how the browser handles the resulting HTTP error.
 
-Granting additional permissions solely to avoid UI login redirects
-would weaken our access-control model.
+Granting additional permissions solely to avoid UI login redirects would weaken our access-control model.
 
-Returning a successful response for an unauthorized request is
-also unacceptable.
+Returning a successful response for an unauthorized request is also unacceptable.
 
-The plugin should continue to return authorization decisions
-according to our ACL policies.
+The plugin should continue to return authorization decisions according to our ACL policies.
 
 
 #### 3.6.5 Configuration Investigation Conclusion
 
-No existing, documented deployment-level configuration was found
-that satisfies all of the following requirements:
+No existing, documented deployment-level configuration was found that satisfies all of the following requirements:
 
 - Keep OIDC authentication enabled.
 - Preserve namespace-level ACL.
@@ -653,29 +576,22 @@ that satisfies all of the following requirements:
 - Display Permission Denied for unauthorized requests.
 - Avoid login redirects caused by resource-level authorization failures.
 
-Existing configuration options can avoid specific scenarios,
-but cannot change the shared Permission Denied redirect behavior.
+Existing configuration options can avoid specific scenarios, but cannot change the shared Permission Denied redirect behavior.
 
-A generic UI behavior change is therefore required unless an
-existing upstream extension mechanism can provide equivalent
-behavior without modifying the upstream implementation.
+A generic UI behavior change is therefore required unless an existing upstream extension mechanism can provide equivalent behavior without modifying the upstream implementation.
 
-No suitable configuration-only extension was identified during
-this investigation.
+No suitable configuration-only extension was identified during this investigation.
 
 
 ### 3.7 Compatibility Risk: Temporal Server Error Mapping
 
-A critical consideration is that Temporal Server does not always
-distinguish authentication failures from authorization failures
-through their gRPC status codes.
+A critical consideration is that Temporal Server does not always distinguish authentication failures from authorization failures through their gRPC status codes.
 
 Source:
 
 [common/authorization/interceptor.go](https://github.com/temporalio/temporal/blob/main/common/authorization/interceptor.go)
 
-The interceptor defines its generic unauthorized error using
-a Permission Denied service error.
+The interceptor defines its generic unauthorized error using a Permission Denied service error.
 
 Conceptually:
 
@@ -689,12 +605,9 @@ The same generic error can be returned when:
 - The Authorizer returns a deny decision.
 - The Authorizer encounters an internal error.
 
-Newer upstream versions also expose an
-`exposeAuthorizerErrors` mechanism for errors returned by the
-Authorizer.
+Newer upstream versions also expose an `exposeAuthorizerErrors` mechanism for errors returned by the Authorizer.
 
-This does not automatically distinguish all ClaimMapper failures
-from authorization failures and does not control UI redirects.
+This does not automatically distinguish all ClaimMapper failures from authorization failures and does not control UI redirects.
 
 | Failure | Possible Server Response | Risk if All 403 Redirects Are Disabled |
 |---|---|---|
@@ -705,10 +618,9 @@ from authorization failures and does not control UI redirects.
 | ACL backend unavailable | PERMISSION_DENIED or another error | Request must remain denied |
 
 ```mermaid
-flowchart TB
-    A["Incoming gRPC request"]
+flowchart LR
+    A["Incoming gRPC request"] --> B["ClaimMapper"]
 
-    A --> B["ClaimMapper"]
     B -->|Valid claims| C["Authorizer"]
     B -->|Authentication or mapping failure| D["Generic Permission Denied"]
 
@@ -719,15 +631,12 @@ flowchart TB
     F -->|Default behavior| D
     F -->|Expose underlying error if supported| G["Underlying error"]
 
-    D --> H["HTTP 403 Forbidden"]
-    H --> I["UI shared error handler"]
+    D --> H["HTTP 403 Forbidden<br/>UI shared error handler"]
 ```
 
-Therefore, authentication recovery must be validated before
-disabling Permission Denied redirects in production.
+Therefore, authentication recovery must be validated before disabling Permission Denied redirects in production.
 
-The UI must not assume that every HTTP 403 response necessarily
-represents a resource-level authorization failure.
+The UI must not assume that every HTTP 403 response necessarily represents a resource-level authorization failure.
 
 This is also an important consideration for upstream PR review.
 
@@ -736,8 +645,7 @@ This is also an important consideration for upstream PR review.
 
 ### 4.1 Solution Comparison
 
-Estimated LOC refers to approximate changed production-code lines,
-excluding unit tests, documentation, and generated files.
+Estimated LOC refers to approximate changed production-code lines, excluding unit tests, documentation, and generated files.
 
 The estimates are preliminary and depend on the target UI version.
 
@@ -766,7 +674,7 @@ These are engineering estimates, not measured patch sizes.
 
 This is the preferred long-term solution because it:
 
-- Addresses the shared root cause.
+- Addresses the shared root cause of I-2 and I-3.
 - Avoids modifying individual UI features.
 - Keeps our custom ACL implementation unchanged.
 - Preserves backward compatibility.
@@ -774,9 +682,7 @@ This is the preferred long-term solution because it:
 - Can be contributed to the upstream community.
 - Allows us to return to the official UI image after adoption.
 
-S5 can be considered as a temporary downstream patch if we
-need to unblock internal production usage before the upstream
-solution is available.
+S5 can be considered as a temporary downstream patch if we need to unblock internal production usage before the upstream solution is available.
 
 The long-term objective is not to maintain either patch internally.
 
@@ -808,51 +714,51 @@ The configuration names are proposals.
 
 They are not existing Temporal configuration options.
 
-The final naming and configuration placement should be agreed
-with upstream maintainers.
+The final naming and configuration placement should be agreed with upstream maintainers.
 
 
 ### 4.4 Proposed Architecture
 
 ```mermaid
-flowchart TB
+flowchart LR
     subgraph Deployment["Deployment Configuration"]
-        ENV["Kubernetes Environment Variable"]
-        YAML["UI Server YAML Configuration"]
+        direction TB
+        ENV["Kubernetes environment variable"]
+        YAML["UI Server YAML configuration"]
+        ENV --> YAML
     end
 
     subgraph Server["UI Server"]
-        CFG["Authentication Configuration"]
-        SETTINGS["UI Settings Response"]
+        direction TB
+        CFG["Authentication configuration"]
+        SETTINGS["UI Settings response"]
+        CFG --> SETTINGS
     end
 
     subgraph Browser["Temporal Web UI"]
-        HANDLER["Shared API Error Handler"]
+        direction TB
+        HANDLER["Shared API error handler"]
         DECISION{"redirectOnForbidden?"}
         LOGIN["Existing login redirect"]
         ERROR["Display Permission Denied<br/>Preserve navigation and session"]
+
+        HANDLER -->|HTTP 403 Forbidden| DECISION
+        DECISION -->|true or omitted| LOGIN
+        DECISION -->|false| ERROR
     end
 
-    ENV --> YAML
     YAML --> CFG
-    CFG --> SETTINGS
-    SETTINGS --> HANDLER
-
-    HANDLER -->|HTTP 403 Forbidden| DECISION
-    DECISION -->|true or omitted| LOGIN
-    DECISION -->|false| ERROR
+    SETTINGS -->|Configuration value| HANDLER
 ```
 
-The new configuration is passed from UI Server to the browser
-through the existing UI settings mechanism.
+The new configuration is passed from UI Server to the browser through the existing UI settings mechanism.
 
 No ACL information needs to be added to the settings response.
 
 
 ### 4.5 Expected Code Changes
 
-All proposed changes should be made in the `temporalio/ui`
-repository.
+All proposed changes should be made in the `temporalio/ui` repository.
 
 | Component | Proposed Change | Estimated LOC |
 |---|---|---:|
@@ -871,19 +777,16 @@ Key implementation files:
 - `src/lib/utilities/handle-error.ts`
 - `src/lib/utilities/handle-error.test.ts`
 
-The exact settings serialization files and TypeScript settings
-definitions must be confirmed against the selected release tag.
+The exact settings serialization files and TypeScript settings definitions must be confirmed against the selected release tag.
 
-The implementation should reuse the existing settings and
-notification mechanisms.
+The implementation should reuse the existing settings and notification mechanisms.
 
 No feature-specific ACL logic should be introduced.
 
 
 ### 4.6 Conceptual Implementation
 
-The implementation should make the existing shared redirect
-behavior conditional.
+The implementation should make the existing shared redirect behavior conditional.
 
 Illustrative TypeScript pseudocode:
 
@@ -901,8 +804,7 @@ function handleForbidden(error, settings) {
 }
 ```
 
-Both existing error-handling entry points should respect the
-same configuration:
+Both existing error-handling entry points should respect the same configuration:
 
 - `handleError()`
 - `handleUnauthorizedOrForbiddenError()`
@@ -915,17 +817,13 @@ The implementation must also preserve:
 - Existing request-specific error handlers.
 - Server-side authorization enforcement.
 
-For Go configuration, care must be taken to distinguish an
-explicit `false` value from an omitted configuration field.
+For Go configuration, care must be taken to distinguish an explicit `false` value from an omitted configuration field.
 
-A plain boolean with an incorrect zero-value default could
-unintentionally change the behavior of existing deployments.
+A plain boolean with an incorrect zero-value default could unintentionally change the behavior of existing deployments.
 
-The implementation should use the upstream default-loading
-convention or an optional boolean with explicit default resolution.
+The implementation should use the upstream default-loading convention or an optional boolean with explicit default resolution.
 
-The above pseudocode is illustrative and is not intended
-to be a directly compilable patch.
+The above pseudocode is illustrative and is not intended to be a directly compilable patch.
 
 
 ### 4.7 Expected Request Flow After the Change
@@ -960,35 +858,32 @@ sequenceDiagram
 
 ### 4.8 Expected Behavior and Coverage
 
-| Scenario | Current Behavior | Expected Behavior After Change |
+| Observed Issue | Current Behavior | Expected Behavior After Change |
 |---|---|---|
-| Access authorized namespace | Success | Unchanged |
-| Access unauthorized namespace | Login redirect | Display Permission Denied |
-| Access unauthorized Nexus Endpoint page | Login redirect | Display Permission Denied |
-| Return to authorized namespace after denial | May require re-login | Continue without re-login |
-| Access unauthorized Workflow | May trigger login redirect | Display Permission Denied |
-| Execute unauthorized Workflow termination | May trigger login redirect | Reject operation without re-login |
-| Execute unauthorized Workflow signal | May trigger login redirect | Reject operation without re-login |
-| Access unauthorized Schedule | May trigger login redirect | Display Permission Denied |
-| Access unauthorized Worker information | May trigger login redirect | Display Permission Denied |
-| Access unauthorized Search Attributes | May trigger login redirect | Display Permission Denied |
-| Permissions revoked during active session | Subsequent denial may trigger login redirect | Deny requests while preserving navigation |
-| HTTP 401 Unauthorized | Authentication redirect | Unchanged |
-| Other HTTP errors | Existing error handling | Unchanged |
-| Namespace list visibility | All namespaces may be visible | Unchanged |
-| Nexus menu visibility | Based on server capability | Unchanged |
+| I-1: Namespace visibility | All returned namespaces may be visible | Unchanged; ACL-aware filtering is deferred |
+| I-2: Unauthorized namespace access | Login redirect | Display Permission Denied; allow navigation to authorized namespaces without re-login |
+| I-3: Unauthorized Nexus access | Login redirect | Display Permission Denied; allow navigation to other authorized pages without re-login |
 
-The intended coverage is all unintended login redirects caused by
-Permission Denied responses that pass through the modified shared
-error handlers.
+The proposed solution is not limited to namespace and Nexus access. It is intended to address all unintended login redirects caused by Permission Denied responses that pass through the modified shared error handlers.
+
+Potential additional coverage includes Workflow, Schedule, Worker information, Search Attributes, and other API requests using the same error-handling path.
+
+These are expected benefits inferred from the shared implementation, not additional issues observed in our deployment.
+
+| Additional Behavior to Verify | Expected Result |
+|---|---|
+| Authorized resources and operations | Unchanged |
+| Other resource-level Permission Denied responses using shared handlers | Display permission error; no login redirect |
+| Permissions revoked during active session | Subsequent unauthorized requests are denied; navigation remains available |
+| HTTP 401 Unauthorized | Existing authentication recovery preserved |
+| Other HTTP errors | Existing error handling preserved |
+| Nexus menu visibility | Unchanged; based on server capability |
 
 This is not a guarantee that every UI request uses those handlers.
 
-Request-specific callbacks, page-level error handlers, authentication
-middleware, and independent redirect logic must also be audited.
+Request-specific callbacks, page-level error handlers, authentication middleware, and independent redirect logic must also be audited.
 
-Any remaining independent Permission Denied redirect paths should
-be identified through source-code review and regression testing.
+Any remaining independent Permission Denied redirect paths should be identified through source-code review and regression testing.
 
 
 ### 4.9 Non-Goals
@@ -999,7 +894,7 @@ The proposed solution does not require:
 - Modifying our Authorizer plugin.
 - Changing our ACL metadata model.
 - Granting additional system-level permissions.
-- Filtering namespaces according to ACL.
+- Filtering namespaces according to ACL (I-1).
 - Hiding the Nexus navigation entry.
 - Disabling Nexus globally.
 - Introducing a custom permissions API.
@@ -1007,8 +902,7 @@ The proposed solution does not require:
 - Implementing permission-aware operation buttons.
 - Modifying Temporal Server core code as part of the initial PR.
 
-These may be considered separately if future requirements
-justify the additional maintenance cost.
+These may be considered separately if future requirements justify the additional maintenance cost.
 
 
 ### 4.10 Regression Test Matrix
@@ -1031,10 +925,10 @@ justify the additional maintenance cost.
 | ID | Test Scenario | Expected Result |
 |---|---|---|
 | T09 | Access authorized namespace | Success |
-| T10 | Access unauthorized namespace | Permission Denied without login redirect |
+| T10 | Access unauthorized namespace (I-2) | Permission Denied without login redirect |
 | T11 | Switch back to authorized namespace | Success without re-login |
 | T12 | Direct URL access to unauthorized namespace | Permission Denied; navigation remains available |
-| T13 | Access Nexus without permission | Permission Denied without login redirect |
+| T13 | Access Nexus without permission (I-3) | Permission Denied without login redirect |
 | T14 | Access Nexus with permission | Success |
 | T15 | Unauthorized Workflow operation | Operation denied without login redirect |
 | T16 | Unauthorized Schedule operation | Operation denied without login redirect |
@@ -1060,8 +954,7 @@ justify the additional maintenance cost.
 
 Authentication-related tests are release-blocking.
 
-If authentication recovery cannot be reliably preserved, the
-proposed implementation must be revised before production rollout.
+If authentication recovery cannot be reliably preserved, the proposed implementation must be revised before production rollout.
 
 
 ## 5. Upstream Contribution Strategy
@@ -1077,19 +970,16 @@ Relevant upstream issues and pull requests:
 | [temporalio/ui#4144](https://github.com/temporalio/ui/pull/4144) | Allow namespace-scoped users to load the UI without cluster-level access | Addresses UI initialization, not general Permission Denied handling |
 | [Official Security Documentation](https://docs.temporal.io/self-hosted-guide/security#system-permissions) | Recommends using a custom Authorizer for required cluster-scoped read-only APIs | Directly supports our existing architecture |
 
-PR #4144 addresses UI initialization problems for users who lack
-permissions for cluster-scoped APIs.
+PR #4144 addresses UI initialization problems for users who lack permissions for cluster-scoped APIs.
 
-Our deployment already addresses this problem through the
-custom Authorizer plugin.
+Our deployment already addresses this problem through the custom Authorizer plugin.
 
 We explicitly allow:
 
 - `GetClusterInfo`
 - `ListNamespaces`
 
-Therefore, our current problem is different from the problem
-addressed by PR #4144.
+Therefore, our current problem is different from the problem addressed by PR #4144.
 
 | Aspect | Our Existing Implementation | PR #4144 | Proposed Solution |
 |---|---|---|---|
@@ -1099,14 +989,12 @@ addressed by PR #4144.
 | Unauthorized Nexus access | Login redirect | Not generally addressed | Preserve session |
 | Shared Permission Denied handling | Upstream behavior | Not generally changed | Configurable |
 
-Our proposal should be treated as a generic UI enhancement,
-rather than a replacement for PR #4144.
+Our proposal should be treated as a generic UI enhancement, rather than a replacement for PR #4144.
 
 
 ### 5.2 Submit a GitHub Issue Before Implementing the PR
 
-We should first submit a GitHub Issue to the upstream
-`temporalio/ui` repository.
+We should first submit a GitHub Issue to the upstream `temporalio/ui` repository.
 
 Issue submission:
 
@@ -1136,8 +1024,7 @@ The issue should not expose:
 
 ### 5.3 Why Submit an Issue First
 
-Submitting an issue before implementing the PR allows upstream
-maintainers to provide early feedback on:
+Submitting an issue before implementing the PR allows upstream maintainers to provide early feedback on:
 
 - Whether they consider the current behavior a bug or a feature.
 - Whether a configuration option is preferred.
@@ -1146,35 +1033,43 @@ maintainers to provide early feedback on:
 - Compatibility with existing authentication mechanisms.
 - Whether a related implementation is already planned.
 
-This can reduce unnecessary implementation work and repeated
-PR revisions.
+This can reduce unnecessary implementation work and repeated PR revisions.
 
-It may shorten the overall contribution process, although
-upstream review and merge timelines cannot be guaranteed.
+It may shorten the overall contribution process, although upstream review and merge timelines cannot be guaranteed.
 
-Temporal UI has accepted external contributions for related
-namespace-level authorization issues, including PR #4144.
+Temporal UI has accepted external contributions for related namespace-level authorization issues, including PR #4144.
 
 
 ### 5.4 Contribution Workflow
 
 ```mermaid
-flowchart TB
-    A["Confirm behavior on deployed UI version"]
-    B["Reproduce on upstream release"]
-    C["Submit GitHub Issue"]
-    D["Discuss preferred design with maintainers"]
-    E["Agree on scope and configuration semantics"]
-    F["Implement minimal generic change"]
-    G["Add regression tests"]
-    H["Submit upstream PR"]
-    I["Upstream review and merge"]
-    J["Official UI release"]
-    K["Adopt official image and configuration"]
-    L["Remove temporary internal patch"]
+flowchart LR
+    subgraph Preparation["1. Preparation"]
+        direction TB
+        A["Confirm deployed behavior"]
+        B["Reproduce on upstream release"]
+        C["Submit GitHub Issue"]
+        A --> B --> C
+    end
 
-    A --> B --> C --> D --> E
-    E --> F --> G --> H --> I --> J --> K --> L
+    subgraph Contribution["2. Contribution"]
+        direction TB
+        D["Agree on design with maintainers"]
+        E["Implement minimal change<br/>and regression tests"]
+        F["Submit PR for review"]
+        D --> E --> F
+    end
+
+    subgraph Adoption["3. Adoption"]
+        direction TB
+        G["Upstream merge and official release"]
+        H["Adopt official image and configuration"]
+        I["Remove temporary internal patch"]
+        G --> H --> I
+    end
+
+    C --> D
+    F --> G
 ```
 
 Implementation checklist:
@@ -1199,8 +1094,7 @@ Implementation checklist:
 
 ### 5.5 Temporary Internal Solution
 
-If the upstream solution is not available before our production
-rollout, we can maintain a small, isolated UI patch temporarily.
+If the upstream solution is not available before our production rollout, we can maintain a small, isolated UI patch temporarily.
 
 The temporary patch should:
 
@@ -1211,23 +1105,21 @@ The temporary patch should:
 - Be easy to remove once the upstream fix is available.
 
 ```mermaid
-flowchart TB
-    A["Official Temporal UI Release"]
-    B["Minimal Internal Patch"]
-    C["Internal CI Build"]
-    D["Custom UI Image"]
-    E["ArgoCD / Kubernetes Deployment"]
+flowchart LR
+    subgraph Temporary["Temporary internal solution"]
+        A["Official UI release"] --> B["Minimal internal patch"]
+        B --> C["Internal CI build"] --> D["Custom UI image"]
+    end
 
-    A --> B --> C --> D --> E
+    subgraph LongTerm["Long-term upstream solution"]
+        F["Official release<br/>with upstream fix"] --> G["Official image<br/>and configuration"]
+    end
 
-    F["Future Official Release<br/>Containing Upstream Fix"]
-    G["Official Configuration Only"]
-
-    F --> G --> E
+    D --> E["ArgoCD / Kubernetes<br/>Deployment"]
+    G --> E
 ```
 
-The temporary patch must pass the authentication compatibility
-tests before being used in production.
+The temporary patch must pass the authentication compatibility tests before being used in production.
 
 
 ## 6. Final Recommendation
@@ -1240,33 +1132,28 @@ The recommended strategy is:
 | Custom Authorizer | Keep existing implementation |
 | Namespace-level ACL | Keep existing implementation |
 | Cluster-scoped UI initialization APIs | Keep existing allow rules |
-| Namespace filtering | Defer |
+| Namespace filtering (I-1) | Defer |
 | Nexus menu visibility | Keep existing behavior |
 | Nexus authorization | Continue enforcement through custom Authorizer |
-| Permission Denied handling | Introduce configurable shared handling |
+| Permission Denied handling (I-2, I-3) | Introduce configurable shared handling |
 | Temporal Server core changes | Avoid for the initial solution |
 | Long-term UI customization | Avoid |
 | Upstream contribution | Submit Issue first, followed by PR |
 
-The proposed solution should allow authenticated users to receive
-Permission Denied errors without being unnecessarily redirected
-to the login page.
+The proposed solution should allow authenticated users to receive Permission Denied errors without being unnecessarily redirected to the login page.
 
-It should cover Namespace, Nexus, Workflow, Schedule, and other
-features that use the shared Permission Denied error-handling path.
+It is intended to cover Namespace and Nexus access, as well as other features that use the same shared Permission Denied error-handling path.
 
-The long-term objective is to deploy official Temporal images
-with configuration changes, while maintaining our custom
-authorization logic entirely within the supported plugin
-architecture.
+Other feature scenarios remain prospective regression-test cases, not additional observed issues.
+
+The long-term objective is to deploy official Temporal images with configuration changes, while maintaining our custom authorization logic entirely within the supported plugin architecture.
 
 
 ## 7. Investigation Scope and Open Questions
 
 Source investigation date: 2026-12-11.
 
-The investigation is based on the publicly available upstream
-source code and official documentation.
+The investigation is based on the publicly available upstream source code and official documentation.
 
 The following items still require validation:
 
@@ -1280,5 +1167,4 @@ The following items still require validation:
 
 The proposed configuration is not currently available upstream.
 
-The implementation and LOC estimates have not yet been validated
-through a compiled patch or integration tests.
+The implementation and LOC estimates have not yet been validated through a compiled patch or integration tests.
