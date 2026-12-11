@@ -700,25 +700,23 @@ This is also an important consideration for upstream PR review.
 
 Estimated LOC refers to approximate changed production-code lines, excluding unit tests, documentation, and generated files.
 
-The estimates are preliminary and depend on the target UI version.
-
-| ID | Solution | Estimated LOC | Impact / Coverage | Pros/Cons |
-|---|---|---:|---|---|
-| S1 | Use existing configuration only | 0 | Avoid selected features or operations | **Pros:** No source changes; use official images. **Cons:** No existing general Permission Denied setting; incomplete coverage |
-| S2 | Disable Nexus | 0 | Nexus only | **Pros:** Simple for supported Server versions. **Cons:** Global feature disablement; version-dependent; no namespace fix |
-| S3 | Expand permissions in the custom Authorizer | 5-30 | Selected API requests | **Pros:** Changes remain in the existing plugin. **Cons:** Grants potentially unnecessary permissions; weakens least-privilege enforcement |
-| S4 | Handle Permission Denied separately in each UI feature | 10-40 per feature | Namespace, Nexus, and individually modified features | **Pros:** Localized changes; limited impact on other features. **Cons:** Repeated implementation; incomplete coverage; increasing maintenance cost |
-| S5 | Remove the shared Permission Denied redirect unconditionally | 5-20 | Requests reaching the shared error handlers | **Pros:** Smallest generic UI patch. **Cons:** Changes default upstream behavior; authentication compatibility risk |
-| S6 | Introduce configurable Permission Denied handling | 30-80 | Requests reaching the shared error handlers | **Pros:** Generic; backward-compatible; configuration-driven; suitable for upstream contribution. **Cons:** Requires UI and UI Server configuration changes; authentication recovery must be tested |
-| S7 | Implement ACL-aware namespace filtering and permission-aware UI | 300-800+ | Namespace visibility, navigation, and operation controls | **Pros:** Better user experience. **Cons:** Large customization; duplicate permission-related logic; high maintenance cost |
-| S8 | Redesign authentication and authorization error mapping | 100-300+ | UI Server, Temporal Server, and potentially other clients | **Pros:** Cleaner error semantics. **Cons:** Broad compatibility impact; larger upstream changes; unsuitable as the initial fix |
+| ID | Solution | Estimated LOC | Impact / Coverage | Pros | Cons |
+|---|---|---:|---|---|---|
+| S1 | Use existing configuration only | 0 | Selected features or operations | No source changes; use official images | No existing general Permission Denied setting; incomplete coverage |
+| S2 | Disable Nexus | 0 | Nexus only | Simple for supported Server versions | Global feature disablement; version-dependent; does not resolve I-2 |
+| S3 | Expand permissions in the custom Authorizer | 5-30 | Selected API requests | Changes remain within the existing plugin | Grants unnecessary permissions; violates the least-privilege principle |
+| S4 | Handle Permission Denied separately in each UI feature | 10-40 per feature | Namespace, Nexus, and individually modified features | Localized changes; limited impact on other features | Repeated implementation; incomplete coverage; increasing maintenance cost |
+| S5 | Remove the shared Permission Denied redirect unconditionally | 5-20 | All requests using the shared error handlers | Smallest generic UI patch; broad coverage | Changes default upstream behavior; authentication compatibility risk |
+| **S6** | **Introduce configurable Permission Denied handling (Recommended)** | **30-80** | All requests using the shared error handlers | Generic; backward-compatible; configuration-driven; suitable for upstream contribution | Requires UI and UI Server configuration changes; authentication recovery must be tested |
+| S7 | Implement ACL-aware namespace filtering and permission-aware UI | 300-800+ | Namespace visibility, navigation, and operation controls | Better user experience; addresses I-1 | Extensive customization; requires additional permission information; high maintenance cost |
+| S8 | Redesign authentication and authorization error mapping | 100-300+ | UI Server, Temporal Server, and potentially other clients | Cleaner separation of authentication and authorization failures | Broad compatibility impact; larger upstream changes; unsuitable as the initial fix |
 
 Additional estimated changes for S6:
 
 - Unit and integration tests: approximately 50-150 LOC.
 - Documentation and configuration examples: approximately 15-40 LOC.
 
-These are engineering estimates, not measured patch sizes.
+All LOC figures are preliminary engineering estimates rather than measured patch sizes.
 
 
 ### 4.2 Recommended Solution
