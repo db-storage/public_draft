@@ -1277,6 +1277,24 @@ Before implementing S6, we should discuss the existing
 follow-up plan with upstream maintainers to avoid duplicated
 efforts and agree on the preferred implementation.
 
+The original in-app Permission Denied handling implementation
+(commit 4f8cb9a) was reverted in commit 4b6a1b2.
+
+The stated reason was its potential impact on other applications
+consuming the Temporal UI package. Additional compatibility
+testing was required before adopting the new behavior.
+
+The revert does not indicate a rejection of in-app Permission
+Denied handling as a design direction.
+
+Our proposed configurable approach (S6) may mitigate this
+compatibility concern by preserving the existing default behavior
+and allowing deployments to explicitly opt into the new behavior.
+
+References:
+- https://github.com/temporalio/ui/pull/4007
+- https://github.com/temporalio/ui/commit/4f8cb9a
+- https://github.com/temporalio/ui/commit/4b6a1b2
 
 Relevant upstream issues and pull requests:
 
