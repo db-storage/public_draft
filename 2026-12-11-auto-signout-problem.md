@@ -1243,6 +1243,41 @@ If authentication recovery cannot be reliably preserved, the proposed implementa
 
 ### 5.1 Related Upstream Work
 
+### Most Relevant Upstream PR: #4007
+
+[Stop the SSO sign-in loop for users without permission](https://github.com/temporalio/ui/pull/4007)
+
+Merged on October 12, 2026.
+
+This PR addresses SSO sign-in loops caused by Permission Denied
+(HTTP 403 Forbidden) responses.
+
+However, it explicitly acknowledges a remaining limitation:
+a denied request for an individual namespace or page still
+redirects the user to the login page.
+
+This limitation is directly related to I-2 and I-3.
+
+The maintainers also identified a follow-up improvement:
+display permission errors within the application while
+preserving the application shell and navigation.
+
+Interestingly, an in-app Permission Denied implementation
+was attempted but subsequently reverted in the same PR:
+
+- 4f8cb9a: Show 403 inside the app instead of sending the user to sign in.
+- 4b6a1b2: Revert the above change.
+
+The proposed configurable approach (S6) may address the
+remaining limitation while preserving backward compatibility
+for existing deployments and applications consuming the
+Temporal UI package.
+
+Before implementing S6, we should discuss the existing
+follow-up plan with upstream maintainers to avoid duplicated
+efforts and agree on the preferred implementation.
+
+
 Relevant upstream issues and pull requests:
 
 | Reference | Description | Relevance |
