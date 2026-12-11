@@ -696,6 +696,237 @@ This is also an important consideration for upstream PR review.
 
 ## 4. Candidate Solutions
 
+### Solution Details: S4, S6 and S7
+
+#### S4: Feature-specific Permission Denied Handling
+
+Modify individual UI features to handle Permission Denied locally, instead of triggering the shared login redirect.
+
+| Component | Changes |
+|---|---|
+| Web UI - Namespace | Handle Permission Denied when accessing unauthorized namespaces |
+| Web UI - Nexus | Handle Permission Denied when retrieving Nexus Endpoints |
+| Web UI - Other Features | Add similar error handling wherever necessary |
+| UI Server | No changes |
+| ClaimMapper / Authorizer | No changes |
+| Temporal Server | No changes |
+
+Implementation approach:
+
+- Use request-specific error callbacks or local error handlers.
+- Prevent denied requests from triggering the shared login redirect.
+- Display an appropriate error message while preserving navigation.
+- Repeat the implementation for each affected feature.
+
+```mermaid
+flowchart LR
+    subgraph UI["Temporal Web UI"]
+        A["Namespace"] --> A1["Local Error Handler"]
+        B["Nexus"] --> B1["Local Error Handler"]
+        C["Other Features"] --> C1["Local Error Handler"]
+    end
+
+    A1 --> D["Display Permission Denied"]
+    B1 --> D
+    C1 --> D
+```
+
+Estimated changes: 10-40 LOC per feature.
+
+Coverage:
+
+- I-1: Not resolved.
+- I-2: Resolved through Namespace-specific changes.
+- I-3: Resolved through Nexus-specific changes.
+- Other features: Require additional modifications.
+
+The main disadvantage is that every affected feature must be identified and modified individually.
+
+
+#### S6: Configurable Shared Permission Denied Handling (Recommended)
+
+Introduce a deployment-level configuration option to control the shared Permission Denied login redirect.
+
+| Component | Changes |
+|---|---|
+| UI Server - Configuration | Introduce `auth.redirectOnForbidden` |
+| UI Server - Docker Configuration | Support `TEMPORAL_AUTH_REDIRECT_ON_FORBIDDEN` |
+| UI Server - Settings API | Pass the configuration to the browser |
+| Web UI - Settings Model | Consume the new configuration |
+| Web UI - Shared Error Handler | Make `redirectForbidden()` conditional |
+| Web UI - Individual Features | No changes expected |
+| ClaimMapper / Authorizer | No changes expected |
+| Temporal Server | No changes expected |
+
+Proposed configuration:
+
+```yaml
+auth:
+  redirectOnForbidden: false
+```
+
+Implementation approach:
+
+- Default the configuration to `true` for backward compatibility.
+- Pass the configuration through the existing UI settings mechanism.
+- Modify the shared error-handling mechanism in `handle-error.ts`.
+- When disabled, display Permission Denied instead of redirecting to the login page.
+- Preserve existing HTTP 401 authentication recovery.
+- Preserve normal error propagation and server-side authorization.
+
+```mermaid
+flowchart LR
+    subgraph UI["Temporal Web UI"]
+        A["Namespace"]
+        B["Nexus"]
+        C["Other Features"]
+        D["Shared Error Handler"]
+
+        A --> D
+        B --> D
+        C --> D
+    end
+
+    E["UI Server Configuration<br/>redirectOnForbidden"]
+    F{"Redirect Enabled?"}
+    G["Redirect to Login"]
+    H["Display Permission Denied"]
+
+    E -->|UI Settings API| F
+    D -->|HTTP 403 Forbidden| F
+    F -->|Yes| G
+    F -->|No| H
+```
+
+Estimated changes:
+
+- Production code: 30-80 LOC.
+- Tests: 50-150 LOC.
+- Documentation: 15-40 LOC.
+
+Coverage:
+
+- I-1: Not resolved.
+- I-2: Resolved through shared error handling.
+- I-3: Resolved through shared error handling.
+- Other features: Covered if they use the same shared error-handling mechanism.
+
+No custom ACL logic is introduced into the UI.
+
+Authentication-related Permission Denied responses must be tested to ensure that authentication recovery is not affected.
+
+
+#### S7: ACL-aware Namespace Filtering and Permission-aware UI
+
+Make the UI aware of the authenticated user's effective permissions, so that unauthorized resources, navigation entries, and operations can be hidden or disabled.
+
+| Component | Changes |
+|---|---|
+| ACL Permission Model | Expose effective namespace permissions and cluster-level capabilities |
+| UI Server | Provide an authenticated permissions API or equivalent integration |
+| Web UI - Permission Store | Retrieve and maintain current user permissions |
+| Web UI - Namespace Selector | Display authorized namespaces only |
+| Web UI - Navigation | Hide unauthorized features, such as Nexus Endpoints |
+| Web UI - Operation Components | Hide or disable unauthorized operations |
+| ClaimMapper / Authorizer | Reuse existing authorization policies; additional integration may be required |
+| Temporal Server | No core changes required if the permissions integration is implemented externally |
+
+Example permissions response:
+
+```json
+{
+  "namespaces": {
+    "namespace-a": {
+      "role": "admin"
+    },
+    "namespace-b": {
+      "role": "read"
+    }
+  },
+  "capabilities": {
+    "listNexusEndpoints": false,
+    "manageNexusEndpoints": false
+  }
+}
+```
+
+Implementation approach:
+
+- Retrieve effective permissions for the authenticated user.
+- Reuse the existing ACL Permission Model to avoid duplicating authorization policies.
+- Filter namespaces according to the user's effective permissions.
+- Hide Nexus navigation when the user lacks the required cluster-level permissions.
+- Hide or disable unauthorized operation buttons.
+- Refresh permission information when necessary.
+- Continue enforcing every API request through the server-side Authorizer.
+
+```mermaid
+flowchart LR
+    A["ACL Permission Model"] --> B["Authenticated Permissions API"]
+    B --> C["UI Permission Store"]
+
+    subgraph UI["Permission-aware Web UI"]
+        D["Namespace Selector<br/>Filter unauthorized namespaces"]
+        E["Navigation<br/>Hide unauthorized features"]
+        F["Operation Buttons<br/>Disable unauthorized actions"]
+    end
+
+    C --> D
+    C --> E
+    C --> F
+
+    D --> G["Server-side Authorizer"]
+    E --> G
+    F --> G
+```
+
+Estimated changes: 300-800+ LOC.
+
+Coverage:
+
+- I-1: Resolved for UI visibility.
+- I-2: Prevented during normal UI navigation.
+- I-3: Prevented during normal UI navigation.
+- Other features: Require permission-aware UI integration.
+
+However, unauthorized requests may still occur due to:
+
+- Direct URL access.
+- Stale permission information.
+- Permission revocation during an active session.
+- Differences between UI permission state and actual server-side authorization.
+
+Therefore, S7 reduces unauthorized requests but does not fix the underlying Permission Denied login redirect.
+
+S6 would still be necessary for comprehensive error handling.
+
+Additionally, client-side namespace filtering does not prevent users from retrieving namespace metadata directly through the ListNamespaces API. Server-side filtering would be required if metadata confidentiality is a security requirement.
+
+
+#### Component-level Comparison
+
+| Component | S4: Feature-specific | S6: Shared Configurable | S7: Permission-aware |
+|---|---|---|---|
+| ClaimMapper | No change | No change expected | No change expected |
+| Authorizer / ACL Integration | No change | No change expected | Additional permission integration |
+| Temporal Server Core | No change | No change expected | No change required for UI-only filtering |
+| UI Server | No change | Configuration and settings changes | Permissions API or equivalent integration |
+| UI Shared Error Handler | No change | Modified | Not addressed |
+| UI Namespace Components | Modified | No change expected | Modified |
+| UI Nexus Components | Modified | No change expected | Modified |
+| Other UI Features | Modified individually | No change expected | Modified individually |
+| New Permissions API | Not required | Not required | Required or equivalent mechanism |
+| Estimated Production LOC | 10-40 per feature | 30-80 | 300-800+ |
+| Long-term Maintenance Cost | Medium | Low after upstream adoption | High |
+| Upstream Contribution Suitability | Medium | High | Lower for a custom ACL implementation |
+
+S4 handles authorization failures at the individual feature level.
+
+S6 handles authorization failures at the shared error-handling level.
+
+S7 attempts to prevent unauthorized requests at the UI presentation level.
+
+S6 is recommended because it addresses the common root cause with minimal generic changes and without introducing custom authorization logic into Temporal UI.
 ### 4.1 Solution Comparison
 
 Estimated LOC refers to approximate changed production-code lines, excluding unit tests, documentation, and generated files.
