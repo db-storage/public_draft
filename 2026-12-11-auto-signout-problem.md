@@ -1503,3 +1503,49 @@ The following items still require validation:
 The proposed configuration is not currently available upstream.
 
 The implementation and LOC estimates have not yet been validated through a compiled patch or integration tests.
+
+
+
+### Downstream Maintenance Strategy
+
+Our preferred approach is to use official Temporal UI releases without maintaining customized UI or UI Server code.
+
+However, if the upstream contribution and release timeline cannot meet our production requirements, a temporary downstream solution may be necessary.
+
+#### Candidate Approaches
+
+| ID | Approach | Description | Pros | Cons |
+|---|---|---|---|---|
+| M1 | Wait for upstream release (Preferred) | Submit an upstream Issue and PR, and adopt the official release containing the solution | No downstream code maintenance; no custom image build; fully aligned with our design principles | Upstream acceptance and release timeline are uncertain; may delay production rollout |
+| M2 | Release-based Fork + Cherry-pick | Maintain a small set of independent customization commits. For each upgrade, create a new branch from the target upstream release and selectively cherry-pick the required commits | Explicit control over downstream changes; easy to drop changes already adopted upstream; preserves existing release branches; suitable for limited customization | Requires an internal repository and custom image build; manual conflict resolution and regression testing may be required during upgrades |
+| M3 | Fork + Rebase | Maintain a downstream development branch and rebase its customization commits onto newer upstream versions | Convenient for continuous development and interconnected changes; automatically carries forward the downstream commit series; maintains a linear history | Rewrites branch history; less convenient for selectively retiring customizations; may carry forward obsolete changes unless explicitly reviewed |
+| M4 | Upstream Release + Patch Files | Maintain patch files and apply them to pinned upstream source code during CI builds | No full downstream source repository required; customization scope is explicit; lightweight repository | Less convenient for development, code review, and conflict resolution; patch compatibility must be verified during upgrades |
+
+#### Recommended Strategy
+
+- Primary approach: M1 — Wait for an official upstream release.
+- Fallback approach: M2 — Release-based Fork + Selective Cherry-pick.
+- Avoid M3 unless we introduce substantial and continuous downstream development.
+- M4 is viable but less convenient than commit-based maintenance for changes spanning multiple components.
+
+If M2 is required, we should follow these guidelines:
+
+- Base internal release branches on official upstream release tags.
+- Keep each customization small, independent, and self-contained.
+- Use squash merges so that each logical PR corresponds to a single commit.
+- Cherry-pick only the customizations that are still required when upgrading.
+- Perform compatibility checks and regression testing for every upgrade.
+- Continue contributing generic improvements to the upstream community.
+- Monitor upstream releases and security fixes.
+- Retire downstream customizations as soon as equivalent upstream solutions become available.
+
+#### Exit Strategy
+
+Once an official release provides an equivalent solution:
+
+- Stop maintaining the corresponding downstream customization.
+- Stop building custom UI images if no other customizations remain.
+- Switch back to the official Temporal UI image.
+- Control the behavior through official configuration.
+
+The downstream fork should be treated as a temporary delivery mechanism, rather than a long-term product development branch.
