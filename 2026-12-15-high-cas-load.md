@@ -1,4 +1,49 @@
 
+2. 建议增加三个 Panel，定位根因
+Panel 1：Timer Task Processing QPS by Type
+这是目前最重要的一个 Panel，看看实际在执行什么 Timer Task。
+sum by (operation) (
+  rate(task_requests{
+    service_name="history",
+    operation=~"Timer.*"
+  }[$__rate_interval])
+)
+
+
+可能看到的任务类型包括：
+Timer Task	含义
+UserTimer	Workflow 主动设置的 Timer
+ActivityTimeout	Activity 超时检查
+ActivityRetry	Activity 重试
+WorkflowTaskTimeout	Workflow Task 超时检查
+WorkflowRunTimeout	Workflow Run 超时检查
+WorkflowBackoff	Workflow 延迟启动
+DeleteHistoryEvent	历史数据清理
+
+Temporal 的 task_requests 支持通过 operation 区分具体内部任务类型。
+GitHub+2
+
+Panel 2：Timer Task Processing QPS by Namespace
+看看是不是某个业务 Namespace 导致的。
+sum by (namespace, operation) (
+  rate(task_requests{
+    service_name="history",
+    operation=~"Timer.*"
+  }[$__rate_interval])
+)
+
+
+Panel 3：Timer Queue Read Error QPS
+排除失败和重试导致的读请求放大。
+sum(
+  rate(persistence_errors{
+    service_name="history",
+    namespace="system",
+    operation="GetTimerTasks"
+  }[$__rate_interval])
+)
+
+
 
 # Temporal History System Requests - Detailed Monitoring
 
