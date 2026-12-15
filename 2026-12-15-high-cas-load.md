@@ -1,3 +1,411 @@
+
+
+# Temporal History System Requests - Detailed Monitoring
+
+## 1. Objective
+
+Identify the actual operations behind the large number of requests with
+`namespace="system"` in Temporal History Service.
+
+The analysis is based on Temporal Server v1.32.1.
+
+No Temporal Server code changes or additional metric instrumentation are
+required. Existing metrics can be aggregated by the `operation` label.
+
+## 2. System Persistence QPS by Operation
+
+This panel identifies the persistence operations performed by History
+Service on behalf of the internal system caller.
+
+### PromQL
+
+```promql
+sum by (operation) (
+    rate(persistence_requests{
+        service_name="history",
+        namespace="system"
+    }[$__rate_interval])
+)
+```
+
+### Grafana Configuration
+
+| Setting | Value |
+|---|---|
+| Title | History - System Persistence QPS by Operation |
+| Visualization | Time series |
+| Unit | requests/sec |
+| Legend | {{operation}} |
+| Stack series | Normal |
+| Legend mode | Table |
+| Legend values | Mean, Max, Last |
+
+Stacked series make it easier to observe both total system QPS and
+the contribution of individual operations.
+
+### Operation Interpretation
+
+| Operation | Description | Type |
+|---|---|---|
+| `GetTimerTasks` | Retrieves scheduled timer tasks | Read |
+| `GetTransferTasks` | Retrieves pending transfer tasks | Read |
+| `GetVisibilityTasks` | Retrieves pending visibility update tasks | Read |
+| `GetReplicationTasks` | Retrieves cross-cluster replication tasks | Read |
+| `GetArchivalTasks` | Retrieves archival tasks | Read |
+| `GetOutboundTasks` | Retrieves outbound tasks, including Nexus tasks | Read |
+| `RangeComplete*Tasks` | Batch deletion of completed internal tasks | Delete |
+| `UpdateShard` | Persists Shard metadata and processing progress | Write |
+| `GetOrCreateShard` | Retrieves or initializes Shard metadata | Read/Write |
+| `GetWorkflowExecution` | Retrieves Workflow Mutable State | Read |
+| `UpdateWorkflowExecution` | Updates Workflow Mutable State | Write |
+| `ReadHistoryBranch` | Reads Workflow Event History | Read |
+
+Source code:
+
+- [persistence_metric_clients.go](https://github.com/temporalio/temporal/blob/v1.32.1/common/persistence/persistence_metric_clients.go#L391)
+
+## 3. Why System Requests Exist in an Idle Cluster
+
+History Service performs background operations independently of incoming
+business requests.
+
+These operations include:
+
+- Internal task queue polling.
+- Scheduled task lookahead.
+- Shard metadata persistence.
+- Queue checkpoint persistence.
+- Completed task cleanup.
+- Shard ownership management.
+
+### 3.1 Scheduled Queue Lookahead
+
+A representative example is `scheduledQueue.lookAheadTask()`.
+
+Source code:
+
+- [queue_scheduled.go](https://github.com/temporalio/temporal/blob/v1.32.1/service/history/queues/queue_scheduled.go#L215)
+
+This function queries persistence to identify upcoming scheduled tasks,
+using a batch size of 1.
+
+Even if no task is found, subsequent polling can generate additional
+persistence requests.
+
+Therefore, an idle Temporal cluster may still generate significant
+persistence read traffic.
+
+### 3.2 Expected Operations in an Idle Cluster
+
+| Operation | Potential Source |
+|---|---|
+| `GetTimerTasks` | Periodic lookahead and timer queue polling |
+| `GetTransferTasks` | Transfer queue polling |
+| `GetVisibilityTasks` | Visibility queue polling |
+| `UpdateShard` | Shard metadata and queue checkpoint persistence |
+| `RangeComplete*Tasks` | Queue cleanup and processing progress advancement |
+
+The volume of these operations may be influenced by:
+
+- Number of History Shards.
+- Number of active queue processors.
+- Queue polling intervals.
+- Checkpoint intervals.
+- Queue configuration.
+- Workflow activity.
+- Persistence failures and retries.
+
+## 4. History Task Processing QPS by Operation
+
+Persistence metrics describe database operations, but they do not
+directly explain which internal tasks are being executed.
+
+The existing `task_requests` metric provides additional visibility
+into History task processing.
+
+### PromQL
+
+```promql
+sum by (operation) (
+    rate(task_requests{
+        service_name="history"
+    }[$__rate_interval])
+)
+```
+
+### Grafana Configuration
+
+| Setting | Value |
+|---|---|
+| Title | History - Task Processing QPS by Operation |
+| Visualization | Time series |
+| Unit | tasks/sec |
+| Legend | {{operation}} |
+| Stack series | Normal |
+| Legend mode | Table |
+| Legend values | Mean, Max, Last |
+
+Do not restrict this query to `namespace="system"` because actual
+task execution may be attributed to business Namespaces.
+
+### Interpretation
+
+Depending on the task type and instrumentation, the operation label
+can distinguish different internal task execution paths, including
+active and standby processing.
+
+Comparing task processing QPS with persistence QPS helps distinguish
+background polling from actual task execution.
+
+## 5. Additional Monitoring Panels
+
+### 5.1 System Persistence P99 Latency by Operation
+
+```promql
+histogram_quantile(
+    0.99,
+    sum by (le, operation) (
+        rate(persistence_latency_bucket{
+            service_name="history",
+            namespace="system"
+        }[$__rate_interval])
+    )
+)
+```
+
+Purpose:
+
+- Identify slow persistence operations.
+- Detect Cassandra performance degradation.
+- Correlate high request volume with increasing latency.
+
+### 5.2 System Persistence Error QPS by Operation
+
+```promql
+sum by (operation) (
+    rate(persistence_errors{
+        service_name="history",
+        namespace="system"
+    }[$__rate_interval])
+)
+```
+
+Purpose:
+
+- Identify failing persistence operations.
+- Detect retry-related workload amplification.
+- Investigate abnormal system request spikes.
+
+### 5.3 System Persistence Error Ratio by Operation
+
+```promql
+sum by (operation) (
+    rate(persistence_errors{
+        service_name="history",
+        namespace="system"
+    }[$__rate_interval])
+)
+/
+sum by (operation) (
+    rate(persistence_requests{
+        service_name="history",
+        namespace="system"
+    }[$__rate_interval])
+)
+```
+
+Purpose:
+
+- Identify operations with abnormal failure ratios.
+- Distinguish high error counts caused by high traffic from actual
+  reliability degradation.
+
+Grafana unit: Percent (0.0-1.0).
+
+### 5.4 History Task Queue P99 Latency
+
+```promql
+histogram_quantile(
+    0.99,
+    sum by (le, operation) (
+        rate(task_latency_queue_bucket{
+            service_name="history"
+        }[$__rate_interval])
+    )
+)
+```
+
+Purpose:
+
+- Detect internal task processing delays.
+- Identify potential queue backlogs.
+- Correlate persistence performance with task processing delays.
+
+### 5.5 History Task Error QPS
+
+```promql
+sum by (operation) (
+    rate(task_errors{
+        service_name="history"
+    }[$__rate_interval])
+)
+```
+
+Purpose:
+
+- Identify failing internal task types.
+- Investigate task execution failures.
+- Detect potential retry amplification.
+
+### 5.6 System Persistence Request Ratio
+
+```promql
+sum(
+    rate(persistence_requests{
+        service_name="history",
+        namespace="system"
+    }[$__rate_interval])
+)
+/
+sum(
+    rate(persistence_requests{
+        service_name="history"
+    }[$__rate_interval])
+)
+```
+
+Purpose:
+
+- Measure the proportion of persistence traffic attributed to
+  internal system operations.
+- Establish an operational overhead baseline.
+- Observe changes after onboarding business workloads.
+
+### 5.7 System RPC Client QPS by Operation
+
+```promql
+sum by (operation) (
+    rate(client_requests{
+        service_name="history",
+        namespace="system"
+    }[$__rate_interval])
+)
+```
+
+Purpose:
+
+- Identify outgoing internal RPC operations.
+- Distinguish persistence workload from inter-service communication.
+
+## 6. Metric Semantics
+
+| Metric | Question Answered |
+|---|---|
+| `persistence_requests` | What persistence operations is History Service performing? |
+| `persistence_latency` | How long do persistence operations take? |
+| `persistence_errors` | Which persistence operations are failing? |
+| `task_requests` | Which internal tasks is History Service processing? |
+| `task_latency_queue` | How long are internal tasks waiting for processing? |
+| `task_errors` | Which internal task executions are failing? |
+| `service_requests` | Which incoming RPC requests is History Service handling? |
+| `client_requests` | Which outgoing RPC requests is History Service generating? |
+
+## 7. Troubleshooting Matrix
+
+| Observation | Potential Cause | Further Investigation |
+|---|---|---|
+| High GetTimerTasks QPS, low Task QPS | Background polling or lookahead | Shard count, polling configuration |
+| High GetTransferTasks QPS, low Task QPS | Empty queue polling | Queue polling intervals |
+| High UpdateShard QPS | Frequent metadata persistence | Checkpoint configuration, Shard ownership |
+| High persistence QPS and high Task QPS | Active Workflow processing | Workflow workload and task distribution |
+| High persistence QPS and high Error QPS | Persistence failures or retries | Cassandra health, timeout, throttling |
+| High persistence latency and high queue latency | Potential persistence bottleneck | Cassandra latency, CPU, disk, network |
+| High task error QPS | Internal task execution failures | Task type, logs, downstream dependencies |
+| Sudden increase in system QPS after deployment | Potential Shard redistribution or initialization | Pod restarts, Shard ownership changes |
+| High system QPS with stable latency and low error rate | Potentially normal background overhead | Compare with idle cluster baseline |
+
+These observations indicate possible causes rather than definitive
+diagnoses. Correlate multiple metrics before drawing conclusions.
+
+## 8. Recommended Dashboard Panels
+
+| Panel | Metric | Group By | Priority |
+|---|---|---|---|
+| System Persistence QPS by Operation | `persistence_requests` | operation | P0 |
+| History Task Processing QPS | `task_requests` | operation | P0 |
+| System Persistence P99 Latency | `persistence_latency_bucket` | operation | P1 |
+| System Persistence Error QPS | `persistence_errors` | operation | P1 |
+| System Persistence Error Ratio | `persistence_errors`, `persistence_requests` | operation | P1 |
+| History Task Queue P99 Latency | `task_latency_queue_bucket` | operation | P1 |
+| History Task Error QPS | `task_errors` | operation | P1 |
+| System Persistence Request Ratio | `persistence_requests` | N/A | P2 |
+| System RPC Client QPS | `client_requests` | operation | P2 |
+
+Start with the two P0 panels to identify the actual persistence
+operations and distinguish background polling from task execution.
+
+## 9. Follow-up Tasks
+
+### Phase 1: Identify the Workload
+
+- [ ] Verify actual metric names and labels in Prometheus.
+- [ ] Add System Persistence QPS by Operation panel.
+- [ ] Add History Task Processing QPS panel.
+- [ ] Identify the top persistence operations by QPS.
+- [ ] Trace the major operations to the corresponding source code.
+- [ ] Determine whether the traffic is primarily polling or task execution.
+
+### Phase 2: Establish a Baseline
+
+- [ ] Measure System Persistence QPS in an idle cluster.
+- [ ] Measure QPS per History Shard.
+- [ ] Analyze the relationship between QPS and History Shard count.
+- [ ] Analyze the relationship between QPS and queue polling intervals.
+- [ ] Analyze the relationship between QPS and business workload.
+- [ ] Measure the corresponding Cassandra read/write workload.
+- [ ] Establish normal operating ranges.
+
+### Phase 3: Improve Observability
+
+- [ ] Add persistence latency panels.
+- [ ] Add persistence error panels.
+- [ ] Add task queue latency panels.
+- [ ] Add task error panels.
+- [ ] Add System Persistence Request Ratio panel.
+- [ ] Define alerting thresholds based on the observed baseline.
+- [ ] Document troubleshooting procedures.
+
+## 10. Limitations
+
+- The actual operation distribution of the target cluster has not yet
+  been verified.
+- The listed operations are representative examples.
+- Metric names and labels may need adjustment depending on the
+  exporter configuration and Prometheus relabeling rules.
+- Histogram units should be verified before configuring Grafana units.
+- Logical persistence requests do not necessarily correspond one-to-one
+  with physical Cassandra requests.
+- Task request counts may include execution attempts and retries,
+  rather than unique successfully completed tasks.
+- The `namespace="system"` label indicates caller attribution, rather
+  than the actual Namespace associated with the underlying data.
+- High system QPS alone does not indicate a performance problem.
+
+## 11. References
+
+All source code references are pinned to Temporal Server v1.32.1.
+
+- [Temporal Server v1.32.1](https://github.com/temporalio/temporal/tree/v1.32.1)
+- [Temporal Service Metrics Reference](https://docs.temporal.io/references/service-metrics)
+- [CallerInfo Definition](https://github.com/temporalio/temporal/blob/v1.32.1/common/headers/caller_info.go)
+- [Persistence Metric Clients](https://github.com/temporalio/temporal/blob/v1.32.1/common/persistence/persistence_metric_clients.go)
+- [History Queue Base](https://github.com/temporalio/temporal/blob/v1.32.1/service/history/queues/queue_base.go)
+- [History Scheduled Queue](https://github.com/temporalio/temporal/blob/v1.32.1/service/history/queues/queue_scheduled.go)
+- [History Immediate Queue](https://github.com/temporalio/temporal/blob/v1.32.1/service/history/queues/queue_immediate.go)
+- [History RPC Metric Client](https://github.com/temporalio/temporal/blob/v1.32.1/client/history/metric_client.go)
+
+
+
 https://github.com/temporalio/temporal/blob/v1.32.1/common/headers/caller_info.go
 CallerNameSystem = "system"
 
